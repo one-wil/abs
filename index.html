@@ -188,7 +188,7 @@
                 <div><span>Nom et Prénom</span><b id="empName">—</b></div>
                 <div><span>Fonction</span><b id="empFunction">—</b></div>
                 <div><span>Aéroport</span><b id="empAirport">—</b></div>
-                <div><span>Division</span><b id="empDivision">—</b></div>
+                <div><span>Service</span><b id="empService">—</b></div>
               </div>
             </div>
             <div class="status-title">SÉLECTIONNER LE STATUT DE PRÉSENCE</div>
@@ -210,8 +210,8 @@
     <section class="section" id="historique">
       <div class="panel history">
         <div class="panel-head"><div><h3>Historique des pointages</h3><p>Consultez les enregistrements et filtrez les résultats</p></div><div class="toolbar"><input type="date" id="historyDate"><button class="btn btn-light" onclick="loadHistory()">Filtrer</button></div></div>
-        <div class="panel-body" style="padding:14px 18px"><div class="toolbar" style="margin-bottom:12px"><input id="historySearch" placeholder="Matricule, nom, aéroport..." oninput="loadHistory()"><select id="historyStatus" style="width:125px" onchange="loadHistory()"><option value="">Tous les statuts</option><option>OK</option><option>IMP</option></select><input id="historyDivision" placeholder="Division" oninput="loadHistory()"></div></div>
-        <div class="table-wrap"><table><thead><tr><th>N°</th><th>Matricule</th><th>Nom et Prénom</th><th>Aéroport</th><th>Division</th><th>Statut</th><th>Actions</th></tr></thead><tbody id="historyBody"><tr><td colspan="7" class="empty">Chargement des données...</td></tr></tbody></table></div>
+        <div class="panel-body" style="padding:14px 18px"><div class="toolbar" style="margin-bottom:12px"><input id="historySearch" placeholder="Matricule, nom, aéroport..." oninput="loadHistory()"><select id="historyStatus" style="width:125px" onchange="loadHistory()"><option value="">Tous les statuts</option><option>OK</option><option>IMP</option></select><input id="historyService" placeholder="Service" oninput="loadHistory()"></div></div>
+        <div class="table-wrap"><table><thead><tr><th>N°</th><th>Matricule</th><th>Nom et Prénom</th><th>Aéroport</th><th>Service</th><th>Statut</th><th>Actions</th></tr></thead><tbody id="historyBody"><tr><td colspan="7" class="empty">Chargement des données...</td></tr></tbody></table></div>
       </div>
     </section>
 
@@ -224,7 +224,7 @@
             <div class="field"><label for="reportEnd">DATE DE FIN</label><input type="date" id="reportEnd"></div>
           </div>
           <div class="form-row">
-            <div class="field"><label for="reportDivision">DIVISION</label><input id="reportDivision" placeholder="Toutes les divisions"></div>
+            <div class="field"><label for="reportService">SERVICE</label><input id="reportService" placeholder="Tous les services"></div>
             <div class="field"><label for="reportAirport">AÉROPORT</label><input id="reportAirport" placeholder="Tous les aéroports"></div>
           </div>
           <div class="form-row">
@@ -238,7 +238,7 @@
           </div>
           <p class="hint" id="reportInfo">Choisissez une période puis cliquez sur « Générer le rapport ».</p>
         </div>
-        <div class="table-wrap"><table><thead><tr><th>N°</th><th>Date</th><th>Matricule</th><th>Nom et Prénom</th><th>Aéroport</th><th>Division</th><th>Statut</th><th>Date et heure de saisie</th><th>Session</th></tr></thead><tbody id="reportBody"><tr><td colspan="8" class="empty">Aucun rapport généré.</td></tr></tbody></table></div>
+        <div class="table-wrap"><table><thead><tr><th>N°</th><th>Date</th><th>Matricule</th><th>Nom et Prénom</th><th>Aéroport</th><th>Service</th><th>Statut</th><th>Date et heure de saisie</th><th>Session</th></tr></thead><tbody id="reportBody"><tr><td colspan="8" class="empty">Aucun rapport généré.</td></tr></tbody></table></div>
       </div>
     </section>
 <section class="section" id="sessions">
@@ -522,7 +522,7 @@ function renderEmployeeResults(matches, query){
   const box=document.getElementById('employeeResults');
   if(!query){box.classList.remove('show');box.innerHTML='';return;}
   if(!matches.length){box.innerHTML='<div class="employee-results-empty">Aucun agent trouvé avec ce matricule ou ce nom.</div>';box.classList.add('show');return;}
-  box.innerHTML=matches.slice(0,50).map((e,i)=>`<button type="button" class="employee-result" data-index="${i}"><strong>${esc(e.nomPrenom||'Nom non renseigné')}</strong><small>Matricule : ${esc(e.matricule)} · ${esc(e.fonction||'Fonction non renseignée')} · ${esc(e.division||'')}</small></button>`).join('');
+  box.innerHTML=matches.slice(0,50).map((e,i)=>`<button type="button" class="employee-result" data-index="${i}"><strong>${esc(e.nomPrenom||'Nom non renseigné')}</strong><small>Matricule : ${esc(e.matricule)} · ${esc(e.fonction||'Fonction non renseignée')} · ${esc(e.service||'')}</small></button>`).join('');
   box._matches=matches.slice(0,50);
   box.classList.add('show');
 }
@@ -535,7 +535,7 @@ function selectEmployee(employee){
   document.getElementById('empName').textContent=employee.nomPrenom||'—';
   document.getElementById('empFunction').textContent=employee.fonction||'—';
   document.getElementById('empAirport').textContent=employee.aeroport||'—';
-  document.getElementById('empDivision').textContent=employee.division||'—';
+  document.getElementById('empService').textContent=employee.service||'—';
   document.getElementById('employeeCard').classList.add('show');
   document.getElementById('saveBtn').disabled=false;
   toast('Agent sélectionné avec succès.');
@@ -611,7 +611,7 @@ async function loadHistory(){
     date:document.getElementById('historyDate').value,
     search:document.getElementById('historySearch').value,
     statut:document.getElementById('historyStatus').value,
-    division:document.getElementById('historyDivision').value
+    service:document.getElementById('historyService').value
   };
   try{
     const responseRows=await apiRequest("getAttendanceHistory",filters);
@@ -631,7 +631,7 @@ async function loadHistory(){
         : '<span class="readonly-label">Lecture seule</span>';
       return `<tr><td>${index+1}</td><td><strong>${esc(r.matricule)}</strong></td>
         <td>${esc(r.nomPrenom)}</td><td>${esc(r.aeroport)}</td>
-        <td>${esc(r.division)}</td><td><span class="pill pill-${esc(r.statut)}">${esc(r.statut)}</span></td>
+        <td>${esc(r.service)}</td><td><span class="pill pill-${esc(r.statut)}">${esc(r.statut)}</span></td>
         <td>${actions}</td></tr>`;
     }).join('');
   }catch(err){fail(err)}
@@ -711,7 +711,7 @@ async function loadReport(){
   const filters={
     dateFrom:document.getElementById('reportStart').value,
     dateTo:document.getElementById('reportEnd').value,
-    division:document.getElementById('reportDivision').value.trim(),
+    service:document.getElementById('reportService').value.trim(),
     aeroport:document.getElementById('reportAirport').value.trim(),
     statut:document.getElementById('reportStatus').value
   };
@@ -720,7 +720,7 @@ async function loadReport(){
   try{
     const response=await apiRequest('getReportData',filters);
     reportRows=normalizeReportRows(response).map(r=>Array.isArray(r)?({
-      date:r[0],matricule:r[1],nomPrenom:r[2],fonction:r[3],aeroport:r[4],division:r[5],statut:r[6]
+      date:r[0],matricule:r[1],nomPrenom:r[2],fonction:r[3],aeroport:r[4],service:r[5],statut:r[6]
     }):r).filter(r=>String(r.statut||'').toUpperCase()!=='ABS');
     const counts={OK:0,IMP:0};
     reportRows.forEach(r=>{const status=String(r.statut||'').toUpperCase();if(counts[status]!==undefined)counts[status]++});
@@ -728,7 +728,7 @@ async function loadReport(){
     document.getElementById('repOK').textContent=counts.OK;
     document.getElementById('repIMP').textContent=counts.IMP;
     const body=document.getElementById('reportBody');
-    body.innerHTML=reportRows.length?reportRows.map((r,i)=>`<tr><td>${i+1}</td><td>${esc(r.date)}</td><td><strong>${esc(r.matricule)}</strong></td><td>${esc(r.nomPrenom)}</td><td>${esc(r.fonction)}</td><td>${esc(r.aeroport)}</td><td>${esc(r.service)}</td><td><span class="pill pill-${esc(r.statut)}">${esc(r.statut)}</span></td></tr>`).join(''):'<tr><td colspan="8" class="empty">Aucun pointage pour ces critères.</td></tr>' ;
+    body.innerHTML=reportRows.length?reportRows.map((r,i)=>`<tr><td>${i+1}</td><td>${esc(r.date)}</td><td><strong>${esc(r.matricule)}</strong></td><td>${esc(r.nomPrenom)}</td><td>${esc(r.aeroport)}</td><td>${esc(r.service)}</td><td><span class="pill pill-${esc(r.statut)}">${esc(r.statut)}</span></td><td>${esc(r.dateHeure||'—')}</td><td>${esc(r.session||r.utilisateur||'—')}</td></tr>`).join(''):'<tr><td colspan="9" class="empty">Aucun pointage pour ces critères.</td></tr>' ;
     info.textContent=`${reportRows.length} enregistrement(s) trouvé(s). Période : ${filters.dateFrom||'—'} au ${filters.dateTo||'—'}.`;
   }catch(err){reportRows=[];info.textContent='Erreur lors de la génération du rapport.';fail(err)}
 }
@@ -741,7 +741,7 @@ function printReport(previewOnly=false){
   }
   const from=document.getElementById('reportStart').value||'—';
   const to=document.getElementById('reportEnd').value||'—';
-  const division=document.getElementById('reportDivision').value.trim()||'Toutes les divisions';
+  const service=document.getElementById('reportService').value.trim()||'Tous les services';
   const airport=document.getElementById('reportAirport').value.trim()||'Tous les aéroports';
   const status=document.getElementById('reportStatus').value||'Tous les statuts';
   const counts={OK:0,IMP:0};
@@ -758,7 +758,7 @@ function printReport(previewOnly=false){
   const rows=reportRows.map((r,i)=>`
     <tr>
       <td>${i+1}</td><td>${esc(r.matricule)}</td><td>${esc(r.nomPrenom)}</td>
-      <td>${esc(r.aeroport)}</td><td>${esc(r.division)}</td>
+      <td>${esc(r.aeroport)}</td><td>${esc(r.service)}</td>
       <td class="print-status">${esc(String(r.statut||'').toUpperCase())}</td>
       <td>${esc(r.dateHeure || r.derniereModification || '—')}</td>
       <td>${esc(r.session || r.utilisateur || '—')}</td>
@@ -822,7 +822,7 @@ function exportReportExcel(){
   if(typeof XLSX==='undefined'){toast('Le module Excel ne s’est pas chargé. Vérifiez votre connexion Internet.',true);return}
   const data=reportRows.map(r=>({
     'Date':r.date,'Matricule':r.matricule,'Nom et Prénom':r.nomPrenom,
-    'Fonction':r.fonction,'Aéroport':r.aeroport,'Division':r.division,'Statut':r.statut
+    'Fonction':r.fonction,'Aéroport':r.aeroport,'Service':r.service,'Statut':r.statut
   }));
   const ws=XLSX.utils.json_to_sheet(data);
   ws['!cols']=[{wch:14},{wch:16},{wch:28},{wch:22},{wch:20},{wch:20},{wch:12}];
