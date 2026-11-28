@@ -606,7 +606,11 @@ function getReportData(filters) {
       fonction: String(row[3] || ""),
       aeroport: String(row[4] || ""),
       division: String(row[5] || ""),
-      statut: rowStatus
+      statut: rowStatus,
+      // Métadonnées d'audit enregistrées dans les colonnes H et I.
+      dateHeure: String(row[7] || ""),
+      session: String(row[8] || ""),
+      utilisateur: String(row[8] || "")
     });
   }
 
