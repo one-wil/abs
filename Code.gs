@@ -545,23 +545,34 @@ function deleteAttendance(payload) {
 }
 
 /** Index du personnel : Mat. (colonne A) -> Aéroport (C) et Service (D). */
+function normalizeMatricule_(value) {
+  // Matricule is an employee numeric identifier; ignore spaces and formatting characters.
+  return String(value == null ? "" : value).replace(/\D/g, "");
+}
+
 function getPersonnelIndex_() {
   const sheet = getSpreadsheet_().getSheetByName(CONFIG.PERSONNEL_SHEET);
-  if (!sheet) return {};
+  if (!sheet) throw new Error('Onglet "Personnel" introuvable.');
   const values = sheet.getDataRange().getDisplayValues();
   if (values.length < 2) return {};
+
   const headers = headerMap_(values[0]);
-  const cMat = findColumn_(headers, ["Mat.", "Mat"]);
+  // Dans Personnel : A = Mat. (identifiant numérique), C = Aéroport, D = service.
+  const cMat = findColumn_(headers, ["Mat.", "Mat", "Matricule"]);
   const cAirport = findColumn_(headers, ["Aéroport", "Aeroport", "Airport"]);
   const cService = findColumn_(headers, ["Service"]);
+
+  if (cMat < 0) throw new Error('Colonne "Mat." introuvable dans Personnel.');
+  if (cAirport < 0) throw new Error('Colonne "Aéroport" introuvable dans Personnel.');
+  if (cService < 0) throw new Error('Colonne "service" introuvable dans Personnel.');
+
   const index = {};
-  if (cMat < 0) return index;
   for (let i = 1; i < values.length; i++) {
-    const key = String(values[i][cMat] || "").trim();
+    const key = normalizeMatricule_(values[i][cMat]);
     if (!key) continue;
     index[key] = {
-      aeroport: cAirport >= 0 ? String(values[i][cAirport] || "") : "",
-      service: cService >= 0 ? String(values[i][cService] || "") : ""
+      aeroport: String(values[i][cAirport] || "").trim(),
+      service: String(values[i][cService] || "").trim()
     };
   }
   return index;
@@ -574,14 +585,18 @@ function getAttendanceHistory(filters) {
   const personnel = getPersonnelIndex_();
 
   return values.slice(1).filter(function (row) {
-    const info = personnel[String(row[1] || "").trim()] || {};
+    const key = normalizeMatricule_(row[1]);
+    const info = personnel[key] || {};
     if (filters.date && normalizeDate_(row[0]) !== normalizeDate_(filters.date)) return false;
-    if (filters.statut && String(row[6]).toUpperCase() !== String(filters.statut).toUpperCase()) return false;
+    if (filters.statut && String(row[6] || "").toUpperCase() !== String(filters.statut).toUpperCase()) return false;
     if (filters.service && normalize_(info.service || "").indexOf(normalize_(filters.service)) === -1) return false;
-    if (filters.search && normalize_(row[1] + " " + row[2] + " " + (info.aeroport || "") + " " + (info.service || "")).indexOf(normalize_(filters.search)) === -1) return false;
+    if (filters.search && normalize_([
+      row[1], row[2], info.aeroport || "", info.service || ""
+    ].join(" ")).indexOf(normalize_(filters.search)) === -1) return false;
     return true;
   }).reverse().slice(0, 500).map(function (row) {
-    const info = personnel[String(row[1] || "").trim()] || {};
+    const key = normalizeMatricule_(row[1]);
+    const info = personnel[key] || {};
     return {
       date: normalizeDate_(row[0]),
       matricule: row[1],
