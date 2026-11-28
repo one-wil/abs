@@ -342,14 +342,15 @@ function getPersonnelData() {
   if (values.length < 2) return { employees: [], count: 0 };
 
   const headers = headerMap_(values[0]);
-  const cMat = findColumn_(headers, ["Matricule", "N° Matricule", "Numero matricule"]);
-  const cName = findColumn_(headers, ["Nom et Prénom", "Nom et Prenom", "Nom & Prénom", "Nom complet", "Nom"]);
+  const cMat = findColumn_(headers, ["Mat.", "Mat", "N° Matricule", "Numero matricule"]);
+  // Dans cet onglet, la colonne B est intitulée « Matricule » mais contient le nom complet.
+  const cName = findColumn_(headers, ["Matricule", "Nom et Prénom", "Nom et Prenom", "Nom & Prénom", "Nom complet", "Nom"]);
   const cFirst = findColumn_(headers, ["Prénom", "Prenom"]);
   const cFunction = findColumn_(headers, ["Fonction", "Poste", "Emploi"]);
   const cAirport = findColumn_(headers, ["Aéroport", "Aeroport", "Airport"]);
-  const cDivision = findColumn_(headers, ["Division", "Département", "Departement"]);
+  const cService = findColumn_(headers, ["Service"]);
 
-  if (cMat < 0) throw new Error('Colonne "Matricule" introuvable dans Personnel.');
+  if (cMat < 0) throw new Error('Colonne "Mat." introuvable dans Personnel.');
   if (cName < 0) throw new Error('Colonne "Nom" ou "Nom et Prénom" introuvable dans Personnel.');
 
   const employees = [];
@@ -368,7 +369,7 @@ function getPersonnelData() {
       nomPrenom: fullName,
       fonction: cFunction >= 0 ? row[cFunction] : "",
       aeroport: cAirport >= 0 ? row[cAirport] : "",
-      division: cDivision >= 0 ? row[cDivision] : ""
+      service: cService >= 0 ? row[cService] : ""
     });
   }
   return { employees: employees, count: employees.length };
@@ -543,25 +544,51 @@ function deleteAttendance(payload) {
   }
 }
 
+/** Index du personnel : Mat. (colonne A) -> Aéroport (C) et Service (D). */
+function getPersonnelIndex_() {
+  const sheet = getSpreadsheet_().getSheetByName(CONFIG.PERSONNEL_SHEET);
+  if (!sheet) return {};
+  const values = sheet.getDataRange().getDisplayValues();
+  if (values.length < 2) return {};
+  const headers = headerMap_(values[0]);
+  const cMat = findColumn_(headers, ["Mat.", "Mat"]);
+  const cAirport = findColumn_(headers, ["Aéroport", "Aeroport", "Airport"]);
+  const cService = findColumn_(headers, ["Service"]);
+  const index = {};
+  if (cMat < 0) return index;
+  for (let i = 1; i < values.length; i++) {
+    const key = String(values[i][cMat] || "").trim();
+    if (!key) continue;
+    index[key] = {
+      aeroport: cAirport >= 0 ? String(values[i][cAirport] || "") : "",
+      service: cService >= 0 ? String(values[i][cService] || "") : ""
+    };
+  }
+  return index;
+}
+
 /** سجل تاريخي مع المرشحات. */
 function getAttendanceHistory(filters) {
   filters = filters || {};
   const values = ensureAttendanceSheet_().getDataRange().getDisplayValues();
+  const personnel = getPersonnelIndex_();
 
   return values.slice(1).filter(function (row) {
+    const info = personnel[String(row[1] || "").trim()] || {};
     if (filters.date && normalizeDate_(row[0]) !== normalizeDate_(filters.date)) return false;
     if (filters.statut && String(row[6]).toUpperCase() !== String(filters.statut).toUpperCase()) return false;
-    if (filters.division && normalize_(row[5]).indexOf(normalize_(filters.division)) === -1) return false;
-    if (filters.search && normalize_(row[1] + " " + row[2] + " " + row[4] + " " + row[5]).indexOf(normalize_(filters.search)) === -1) return false;
+    if (filters.service && normalize_(info.service || "").indexOf(normalize_(filters.service)) === -1) return false;
+    if (filters.search && normalize_(row[1] + " " + row[2] + " " + (info.aeroport || "") + " " + (info.service || "")).indexOf(normalize_(filters.search)) === -1) return false;
     return true;
   }).reverse().slice(0, 500).map(function (row) {
+    const info = personnel[String(row[1] || "").trim()] || {};
     return {
       date: normalizeDate_(row[0]),
       matricule: row[1],
       nomPrenom: row[2],
       fonction: row[3],
-      aeroport: row[4],
-      division: row[5],
+      aeroport: info.aeroport || row[4] || "",
+      service: info.service || "",
       statut: row[6],
       modification: row[7],
       utilisateur: row[8],
@@ -579,7 +606,7 @@ function getReportData(filters) {
   filters = filters || {};
   const dateFrom = filters.dateFrom ? normalizeDate_(filters.dateFrom) : "";
   const dateTo = filters.dateTo ? normalizeDate_(filters.dateTo) : "";
-  const division = normalize_(filters.division || "");
+  const service = normalize_(filters.service || "");
   const airport = normalize_(filters.aeroport || "");
   const status = String(filters.statut || "").trim().toUpperCase();
 
@@ -593,7 +620,7 @@ function getReportData(filters) {
     const personnelValues = personnelSheet.getDataRange().getDisplayValues();
     if (personnelValues.length > 1) {
       const personnelHeaders = headerMap_(personnelValues[0]);
-      const cPersonnelMat = findColumn_(personnelHeaders, ["Matricule", "N° Matricule", "Numero matricule"]);
+      const cPersonnelMat = findColumn_(personnelHeaders, ["Mat.", "Mat", "Matricule", "N° Matricule", "Numero matricule"]);
       const cPersonnelAirport = findColumn_(personnelHeaders, ["Aéroport", "Aeroport", "Airport"]);
       const cPersonnelService = findColumn_(personnelHeaders, ["Service"]);
       if (cPersonnelMat >= 0) {
@@ -620,18 +647,18 @@ function getReportData(filters) {
     if (dateFrom && date < dateFrom) continue;
     if (dateTo && date > dateTo) continue;
     if (status && rowStatus !== status) continue;
-    if (division && normalize_(row[5]).indexOf(division) === -1) continue;
-    if (airport && normalize_(row[4]).indexOf(airport) === -1) continue;
+    const personnelInfo = personnelByMatricule[String(row[1] || "").trim()] || null;
+    if (service && normalize_(personnelInfo ? personnelInfo.service : "").indexOf(service) === -1) continue;
+    const reportAirport = personnelInfo ? personnelInfo.aeroport : String(row[4] || "");
+    if (airport && normalize_(reportAirport).indexOf(airport) === -1) continue;
 
     reportRows.push({
       date: date,
       matricule: String(row[1] || ""),
       nomPrenom: String(row[2] || ""),
       fonction: String(row[3] || ""),
-      aeroport: personnelByMatricule[String(row[1] || "").trim()]
-        ? personnelByMatricule[String(row[1] || "").trim()].aeroport : String(row[4] || ""),
-      service: personnelByMatricule[String(row[1] || "").trim()]
-        ? personnelByMatricule[String(row[1] || "").trim()].service : "",
+      aeroport: reportAirport,
+      service: personnelInfo ? personnelInfo.service : "",
       division: String(row[5] || ""),
       statut: rowStatus,
       // Métadonnées d'audit enregistrées dans les colonnes H et I.
