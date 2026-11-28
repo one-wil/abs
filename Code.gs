@@ -586,6 +586,30 @@ function getReportData(filters) {
   const values = ensureAttendanceSheet_().getDataRange().getDisplayValues();
   if (values.length <= 1) return [];
 
+  // Pour la feuille imprimée, Aéroport et Service proviennent de l'onglet Personnel.
+  const personnelSheet = getSpreadsheet_().getSheetByName(CONFIG.PERSONNEL_SHEET);
+  const personnelByMatricule = {};
+  if (personnelSheet) {
+    const personnelValues = personnelSheet.getDataRange().getDisplayValues();
+    if (personnelValues.length > 1) {
+      const personnelHeaders = headerMap_(personnelValues[0]);
+      const cPersonnelMat = findColumn_(personnelHeaders, ["Matricule", "N° Matricule", "Numero matricule"]);
+      const cPersonnelAirport = findColumn_(personnelHeaders, ["Aéroport", "Aeroport", "Airport"]);
+      const cPersonnelService = findColumn_(personnelHeaders, ["Service"]);
+      if (cPersonnelMat >= 0) {
+        for (let p = 1; p < personnelValues.length; p++) {
+          const personnelRow = personnelValues[p];
+          const personnelMatricule = String(personnelRow[cPersonnelMat] || "").trim();
+          if (!personnelMatricule) continue;
+          personnelByMatricule[personnelMatricule] = {
+            aeroport: cPersonnelAirport >= 0 ? String(personnelRow[cPersonnelAirport] || "") : "",
+            service: cPersonnelService >= 0 ? String(personnelRow[cPersonnelService] || "") : ""
+          };
+        }
+      }
+    }
+  }
+
   const reportRows = [];
   for (let i = 1; i < values.length; i++) {
     const row = values[i];
@@ -604,7 +628,10 @@ function getReportData(filters) {
       matricule: String(row[1] || ""),
       nomPrenom: String(row[2] || ""),
       fonction: String(row[3] || ""),
-      aeroport: String(row[4] || ""),
+      aeroport: personnelByMatricule[String(row[1] || "").trim()]
+        ? personnelByMatricule[String(row[1] || "").trim()].aeroport : String(row[4] || ""),
+      service: personnelByMatricule[String(row[1] || "").trim()]
+        ? personnelByMatricule[String(row[1] || "").trim()].service : "",
       division: String(row[5] || ""),
       statut: rowStatus,
       // Métadonnées d'audit enregistrées dans les colonnes H et I.
