@@ -314,7 +314,7 @@
  * URL de l'application Web Google Apps Script (/exec).
  * Aucun Cloudflare Worker n'est nécessaire : communication JSONP.
  */
-const API_URL = "https://script.google.com/macros/s/AKfycbwPySRUfw22Dl0mEz5B-tNfj8xNexol9FWYWTyVzu4uiqoVyJaHDGuvCInsbeyfNzb13A/exec";
+const API_URL = "https://script.google.com/macros/s/AKfycbypF7VzWhPTBfqaX-v0vN4wQmFwWz7JT_hShiDG0j5Y_u5mAelg0v1k45lXMPeGC4BUlg/exec";
 
 let authToken = sessionStorage.getItem('presenceAuthToken') || '';
 let currentSession = sessionStorage.getItem('presenceSessionName') || '';
@@ -728,7 +728,7 @@ async function loadReport(){
     document.getElementById('repOK').textContent=counts.OK;
     document.getElementById('repIMP').textContent=counts.IMP;
     const body=document.getElementById('reportBody');
-    body.innerHTML=reportRows.length?reportRows.map((r,i)=>`<tr><td>${i+1}</td><td>${esc(r.date)}</td><td><strong>${esc(r.matricule)}</strong></td><td>${esc(r.nomPrenom)}</td><td>${esc(r.fonction)}</td><td>${esc(r.aeroport)}</td><td>${esc(r.division)}</td><td><span class="pill pill-${esc(r.statut)}">${esc(r.statut)}</span></td></tr>`).join(''):'<tr><td colspan="8" class="empty">Aucun pointage pour ces critères.</td></tr>' ;
+    body.innerHTML=reportRows.length?reportRows.map((r,i)=>`<tr><td>${i+1}</td><td>${esc(r.date)}</td><td><strong>${esc(r.matricule)}</strong></td><td>${esc(r.nomPrenom)}</td><td>${esc(r.fonction)}</td><td>${esc(r.aeroport)}</td><td>${esc(r.service)}</td><td><span class="pill pill-${esc(r.statut)}">${esc(r.statut)}</span></td></tr>`).join(''):'<tr><td colspan="8" class="empty">Aucun pointage pour ces critères.</td></tr>' ;
     info.textContent=`${reportRows.length} enregistrement(s) trouvé(s). Période : ${filters.dateFrom||'—'} au ${filters.dateTo||'—'}.`;
   }catch(err){reportRows=[];info.textContent='Erreur lors de la génération du rapport.';fail(err)}
 }
@@ -787,7 +787,7 @@ function printReport(previewOnly=false){
         <div class="print-stat"><span>Imprévus (IMP)</span><strong>${counts.IMP} — ${pct(counts.IMP)}%</strong></div>
     </div>
     <table class="print-table">
-      <thead><tr><th>N°</th><th>Matricule</th><th>Nom et Prénom</th><th>Aéroport</th><th>Division</th><th>Statut</th><th>Date et heure de saisie</th><th>Session</th></tr></thead>
+      <thead><tr><th>N°</th><th>Matricule</th><th>Nom et Prénom</th><th>Aéroport</th><th>Service</th><th>Statut</th><th>Date et heure de saisie</th><th>Session</th></tr></thead>
       <tbody>${rows}</tbody>
     </table>
     <div class="print-signatures">
