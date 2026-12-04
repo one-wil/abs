@@ -56,6 +56,10 @@ function doGet(e) {
         requireRole_(auth, ["MANAGER"]);
         result = admGetEntryReturns_(payload);
         break;
+      case "admGetAbsenceWorkspace":
+        requireRole_(auth, ["MANAGER"]);
+        result = admGetAbsenceWorkspace_(payload);
+        break;
       case "admValidateEntryReturn":
         requireRole_(auth, ["MANAGER"]);
         result = admValidateEntryReturn_(payload); // classification du type d’absence par le Manager du service
@@ -440,18 +444,35 @@ function isTrueFlag_(value) {
   return ["TRUE", "VRAI", "1", "YES", "OUI"].includes(v);
 }
 
-function admGetEntryReturns_(payload){
-  const target=normalizeDate_(payload.date||getToday_());
-  const sh=ensureAttendanceSheet_();
-  const values=sh.getDataRange().getDisplayValues();
-  const rows=values.slice(1);
+function admGetAbsenceWorkspace_(payload){
+  // One JSONP/API call and one attendance-sheet read for both Manager tables.
+  const values=ensureAttendanceSheet_().getDataRange().getDisplayValues();
   const people=getPersonnelIndex_();
-
-  // Build role lookup once. Legacy rows without an explicit creator role
-  // previously caused a Sessions-sheet read for every inspected row.
   const sessionRows=ensureSessionsSheet_().getDataRange().getDisplayValues();
   const sessionRoles={};
   for(let i=1;i<sessionRows.length;i++) sessionRoles[normalize_(sessionRows[i][0])]=String(sessionRows[i][7]||"ENTRY").toUpperCase();
+  const shared={values:values,people:people,sessionRoles:sessionRoles};
+  const date=normalizeDate_(payload.date||getToday_());
+  return {
+    absences:admGetEntryReturns_({date:date},shared),
+    presence:getAttendanceHistory({date:date},shared)
+  };
+}
+
+function admGetEntryReturns_(payload, shared){
+  const target=normalizeDate_(payload.date||getToday_());
+  const values=shared&&shared.values?shared.values:ensureAttendanceSheet_().getDataRange().getDisplayValues();
+  const rows=values.slice(1);
+  const people=shared&&shared.people?shared.people:getPersonnelIndex_();
+
+  // Build role lookup once. Legacy rows without an explicit creator role
+  // previously caused a Sessions-sheet read for every inspected row.
+  const sessionRoles=(shared&&shared.sessionRoles)?shared.sessionRoles:(()=>{
+    const sessionRows=ensureSessionsSheet_().getDataRange().getDisplayValues();
+    const map={};
+    for(let i=1;i<sessionRows.length;i++) map[normalize_(sessionRows[i][0])]=String(sessionRows[i][7]||"ENTRY").toUpperCase();
+    return map;
+  })();
   const ownerRole=row=>{
     const explicit=String(row[9]||"").trim().toUpperCase();
     if(explicit)return explicit;
@@ -946,19 +967,22 @@ function getPersonnelIndex_() {
 }
 
 /** سجل تاريخي مع المرشحات. */
-function getAttendanceHistory(filters) {
+function getAttendanceHistory(filters, shared) {
   filters = filters || {};
-  const values = ensureAttendanceSheet_().getDataRange().getDisplayValues();
+  const values = shared&&shared.values?shared.values:ensureAttendanceSheet_().getDataRange().getDisplayValues();
   if(values.length<=1)return [];
-  const personnel = getPersonnelIndex_();
+  const personnel = shared&&shared.people?shared.people:getPersonnelIndex_();
   const sheetHeaders = (values[0] || []).map(h=>normalize_(h));
   const managerObservationIndex = sheetHeaders.findIndex(h=>h.indexOf("observation")!==-1&&h.indexOf("manager")!==-1);
   const allRows = values.slice(1);
 
   // Resolve legacy creator roles with one Sessions read, not one read per row.
-  const sessionRows=ensureSessionsSheet_().getDataRange().getDisplayValues();
-  const sessionRoles={};
-  for(let i=1;i<sessionRows.length;i++)sessionRoles[normalize_(sessionRows[i][0])]=String(sessionRows[i][7]||"ENTRY").toUpperCase();
+  const sessionRoles=(shared&&shared.sessionRoles)?shared.sessionRoles:(()=>{
+    const sessionRows=ensureSessionsSheet_().getDataRange().getDisplayValues();
+    const map={};
+    for(let i=1;i<sessionRows.length;i++)map[normalize_(sessionRows[i][0])]=String(sessionRows[i][7]||"ENTRY").toUpperCase();
+    return map;
+  })();
   const roleOf=row=>{
     const explicit=String(row[9]||"").trim().toUpperCase();
     if(explicit)return explicit;
