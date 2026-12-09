@@ -1,0 +1,1229 @@
+/**
+ * Gestion de Présence & Absences — Cloudflare Worker / D1
+ * Phase 1: authentication, personnel, attendance CRUD, dashboard, history and reports.
+ * Google Apps Script remains the production backend until parity tests are complete.
+ */
+const TOKEN_TTL_SECONDS = 21600;
+// D1 operational records start on the agreed go-live date; no earlier pointages are accepted.
+const D1_START_DATE = '2026-12-06';
+const ALLOWED_ROLES = ['ADMIN', 'ADM', 'MANAGER', 'ENTRY'];
+const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(request) });
+    if (url.pathname === '/health' && request.method === 'GET') return health(env, request);
+    if (url.pathname === '/api' && request.method === 'POST') return api(request, env);
+    if (url.pathname === '/api' && request.method === 'GET') {
+      // Temporary GET compatibility for diagnostics only; authenticated business actions use POST.
+      const action = url.searchParams.get('action');
+      if (action === 'health') return health(env, request);
+    }
+    return json({ success: false, error: 'Route introuvable.' }, 404, request);
+  }
+};
+
+function corsHeaders(request) {
+  const origin = request.headers.get('Origin') || '*';
+  return {
+    'Access-Control-Allow-Origin': origin,
+    'Vary': 'Origin',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Max-Age': '86400'
+  };
+}
+function json(data, status = 200, request) {
+  return new Response(JSON.stringify(data), { status, headers: { ...JSON_HEADERS, ...(request ? corsHeaders(request) : {}) } });
+}
+async function health(env, request) {
+  try {
+    const row = await env.DB.prepare(`SELECT
+      (SELECT COUNT(*) FROM personnel) AS personnel,
+      (SELECT COUNT(*) FROM attendance) AS pointages,
+      (SELECT COUNT(*) FROM app_users) AS utilisateurs`).first();
+    return json({ success: true, database: 'connected', ...row }, 200, request);
+  } catch (e) {
+    return json({ success: false, database: 'error', error: e.message }, 500, request);
+  }
+}
+async function api(request, env) {
+  let body;
+  try { body = await request.json(); } catch { return json({ success: false, error: 'Corps JSON invalide.' }, 400, request); }
+  const action = String(body.action || '').trim();
+  const payload = body.payload && typeof body.payload === 'object' ? body.payload : {};
+  try {
+    let result;
+    if (action === 'bootstrapAdmin') result = await bootstrapAdmin(env, payload);
+    else if (action === 'login') result = await login(env, payload);
+    else if (action === 'setSessionPassword') result = await setSessionPassword(env, payload);
+    else {
+      const auth = await requireAuth(request, env, payload.authToken);
+      result = await dispatch(action, payload, auth, env);
+    }
+    return json({ success: true, result }, 200, request);
+  } catch (e) {
+    const status = e.status || 400;
+    return json({ success: false, error: e.message || 'Erreur serveur.' }, status, request);
+  }
+}
+function fail(message, status = 400) { const e = new Error(message); e.status = status; throw e; }
+
+// One-time, secret-protected creation of the first ADMIN account.
+// It is automatically disabled as soon as any app user exists.
+async function bootstrapAdmin(env, p) {
+  const configuredSecret = String(env.ADMIN_BOOTSTRAP_SECRET || '');
+  const suppliedSecret = String(p.secret || '');
+  const password = String(p.password || '');
+  if (configuredSecret.length < 32) fail('Configuration ADMIN_BOOTSTRAP_SECRET absente ou trop courte.', 503);
+  if (!suppliedSecret || suppliedSecret !== configuredSecret) fail('Code d’initialisation incorrect.', 403);
+  if (password.length < 12) fail('Choisissez un mot de passe ADMIN d’au moins 12 caractères.');
+  const existing = await env.DB.prepare('SELECT COUNT(*) AS n FROM app_users').first();
+  if (Number(existing?.n || 0) !== 0) fail('Initialisation déjà effectuée : un utilisateur existe déjà.', 409);
+  const salt = randomHex(24);
+  const hash = await passwordHash(password, salt);
+  const now = new Date().toISOString();
+  const inserted = await env.DB.prepare(`INSERT INTO app_users
+    (session_name,role,service,status,can_write,password_salt,password_hash,created_by,created_at,updated_at)
+    SELECT 'ADMIN','ADMIN',NULL,'ACTIVE',1,?,?,'BOOTSTRAP',?,?
+    WHERE NOT EXISTS (SELECT 1 FROM app_users)`).bind(salt, hash, now, now).run();
+  if (!inserted.meta?.changes) fail('Initialisation déjà effectuée ou en cours. Aucun compte créé.', 409);
+  const admin = await env.DB.prepare("SELECT * FROM app_users WHERE session_name='ADMIN' COLLATE NOCASE").first();
+  await logAudit(env, { id: admin.id, name: 'ADMIN', role: 'ADMIN' }, 'admin.bootstrap.created', 'app_user', 'ADMIN', {});
+  return { message: 'Compte ADMIN créé avec succès. Vous pouvez maintenant vous connecter avec ADMIN et le mot de passe choisi.', sessionName: admin.session_name };
+}
+function norm(value) { return String(value ?? '').trim().toLocaleLowerCase('fr'); }
+function todayAlgiers() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Algiers', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+}
+function normalizeDate(value) {
+  const s = String(value ?? '').trim();
+  if (!s) return '';
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return `${m[1]}-${m[2].padStart(2,'0')}-${m[3].padStart(2,'0')}`;
+  m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (m) return `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
+  return s;
+}
+function b64(bytes) { let s = ''; bytes.forEach(x => s += String.fromCharCode(x)); return btoa(s); }
+async function passwordHash(password, salt) {
+  const data = new TextEncoder().encode(`${salt}:${password}`);
+  return b64(new Uint8Array(await crypto.subtle.digest('SHA-256', data)));
+}
+async function sha256(text) {
+  const data = new TextEncoder().encode(text);
+  return [...new Uint8Array(await crypto.subtle.digest('SHA-256', data))].map(x => x.toString(16).padStart(2,'0')).join('');
+}
+function randomHex(bytes = 32) { const a = crypto.getRandomValues(new Uint8Array(bytes)); return [...a].map(x => x.toString(16).padStart(2,'0')).join(''); }
+async function ensurePasswordResetTable(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    user_id INTEGER PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`).run();
+}
+async function issuePasswordResetCode(env, userId) {
+  await ensurePasswordResetTable(env);
+  const code = randomHex(8).toUpperCase();
+  const now = new Date();
+  const expires = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
+  await env.DB.prepare(`INSERT INTO password_reset_tokens(user_id, token_hash, expires_at, created_at)
+    VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash,
+    expires_at=excluded.expires_at, created_at=excluded.created_at`)
+    .bind(userId, await sha256(code), expires, now.toISOString()).run();
+  return code;
+}
+async function login(env, p) {
+  const name = String(p.sessionName || '').trim();
+  const password = String(p.password || '');
+  if (!name) fail('Nom de session obligatoire.');
+  const user = await env.DB.prepare('SELECT * FROM app_users WHERE session_name = ? COLLATE NOCASE').bind(name).first();
+  if (!user) fail('Nom de session introuvable. Contactez l’administrateur.', 401);
+  const userStatus = String(user.status).toUpperCase();
+  if (userStatus === 'INACTIVE') fail('Cette session est désactivée.', 403);
+  if (!user.password_hash || !user.password_salt || userStatus === 'PENDING_PASSWORD_RESET') {
+    if (userStatus === 'PENDING_PASSWORD_RESET' || userStatus === 'ACTIVE') {
+      return { mustSetPassword: true, sessionName: user.session_name, role: user.role };
+    }
+    fail('Cette session est désactivée.', 403);
+  }
+  if (userStatus !== 'ACTIVE') fail('Cette session est désactivée.', 403);
+  if (!password || await passwordHash(password, user.password_salt) !== user.password_hash) fail('Mot de passe incorrect.', 401);
+  return createSession(env, user);
+}
+async function setSessionPassword(env, p) {
+  const name = String(p.sessionName || '').trim();
+  const code = String(p.resetCode || '').trim().toUpperCase();
+  const password = String(p.password || '');
+  if (!name || !code) fail('Nom de session et code de réinitialisation obligatoires.');
+  if (password.length < 8) fail('Le mot de passe doit contenir au moins 8 caractères.');
+  const user = await env.DB.prepare('SELECT * FROM app_users WHERE session_name = ? COLLATE NOCASE').bind(name).first();
+  if (!user || !['MANAGER','ADM','ENTRY'].includes(String(user.role).toUpperCase()) || !['ACTIVE','PENDING_PASSWORD_RESET'].includes(String(user.status).toUpperCase())) fail('Session introuvable ou inactive.', 404);
+  if (user.password_hash || user.password_salt) fail('Le mot de passe est déjà défini. Demandez une nouvelle réinitialisation à ADM.');
+  await ensurePasswordResetTable(env);
+  const reset = await env.DB.prepare('SELECT token_hash, expires_at FROM password_reset_tokens WHERE user_id=?').bind(user.id).first();
+  if (!reset || new Date(reset.expires_at).getTime() <= Date.now() || await sha256(code) !== reset.token_hash) {
+    fail('Code de réinitialisation invalide ou expiré. Demandez رمزاً جديداً من ADM.', 403);
+  }
+  const salt = randomHex(24), hash = await passwordHash(password, salt), now = new Date().toISOString();
+  const updated = await env.DB.prepare(`UPDATE app_users SET password_salt=?, password_hash=?, status='ACTIVE', updated_at=?
+    WHERE id=? AND password_hash IS NULL AND password_salt IS NULL AND status IN ('ACTIVE','PENDING_PASSWORD_RESET')`)
+    .bind(salt, hash, now, user.id).run();
+  if (!updated.meta?.changes) fail('تم تغيير حالة الحساب أثناء العملية. أعد المحاولة أو اطلب رمزاً جديداً.', 409);
+  await env.DB.prepare('DELETE FROM password_reset_tokens WHERE user_id=?').bind(user.id).run();
+  await env.DB.prepare('UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL').bind(now, user.id).run();
+  const freshUser = await env.DB.prepare('SELECT * FROM app_users WHERE id=?').bind(user.id).first();
+  return createSession(env, freshUser);
+}
+async function createSession(env, user) {
+  const token = randomHex(48), tokenHash = await sha256(token);
+  const now = new Date(), expires = new Date(now.getTime() + TOKEN_TTL_SECONDS * 1000);
+  await env.DB.prepare('INSERT INTO sessions(token_hash,user_id,created_at,expires_at) VALUES(?,?,?,?)')
+    .bind(tokenHash, user.id, now.toISOString(), expires.toISOString()).run();
+  return { token, name: user.session_name, role: user.role, service: user.service || '', canWrite: !!user.can_write };
+}
+async function requireAuth(request, env, tokenFromBody) {
+  const authHeader = request.headers.get('Authorization') || '';
+  const token = String(tokenFromBody || authHeader.replace(/^Bearer\s+/i, '')).trim();
+  if (!token) fail('Session expirée. Veuillez vous reconnecter.', 401);
+  const tokenHash = await sha256(token);
+  const row = await env.DB.prepare(`SELECT s.token_hash,s.expires_at,s.revoked_at,u.* FROM sessions s
+    JOIN app_users u ON u.id=s.user_id WHERE s.token_hash=?`).bind(tokenHash).first();
+  if (!row || row.revoked_at || new Date(row.expires_at).getTime() <= Date.now()) fail('Session expirée. Veuillez vous reconnecter.', 401);
+  if (String(row.status).toUpperCase() !== 'ACTIVE') fail('Session révoquée ou inactive.', 401);
+  if (!ALLOWED_ROLES.includes(row.role)) fail('Rôle de session invalide.', 403);
+  return { id: row.id, name: row.session_name, role: row.role, service: row.service || '', canWrite: !!row.can_write };
+}
+function requireRole(auth, roles) { if (!roles.includes(auth.role)) fail('Accès non autorisé pour ce profil.', 403); }
+function requireWrite(auth) {
+  if (auth.role === 'MANAGER') fail('Le Manager dispose uniquement du droit de traitement des absences de son service.', 403);
+  if (!['ADMIN','ADM','ENTRY'].includes(auth.role)) fail('Rôle non autorisé à saisir.', 403);
+  if (auth.role !== 'ADMIN' && !auth.canWrite) fail('Accès en lecture seule : l’administrateur n’a pas autorisé la saisie pour cette session.', 403);
+}
+async function logAudit(env, auth, action, type, id, details = {}) {
+  await env.DB.prepare('INSERT INTO audit_logs(actor_user_id,actor_name,action,entity_type,entity_id,details_json) VALUES(?,?,?,?,?,?)')
+    .bind(auth?.id || null, auth?.name || 'SYSTEM', action, type || null, id == null ? null : String(id), JSON.stringify(details)).run();
+}
+
+async function admClearAllPointages(env, p, auth) {
+  requireRole(auth, ['ADMIN']);
+  if (String(p.confirmation || '') !== 'VIDER POINTAGE') {
+    fail('Confirmation invalide. Aucun pointage n’a été supprimé.', 400);
+  }
+
+  const countRow = await env.DB.prepare(
+    'SELECT COUNT(*) AS total FROM attendance'
+  ).first();
+  const deletedCount = Number(countRow?.total || 0);
+
+  if (!deletedCount) {
+    return {
+      success: true,
+      deletedCount: 0,
+      message: 'Aucun pointage à supprimer. La base est déjà vide.'
+    };
+  }
+
+  const now = new Date().toISOString();
+  // D1 batch executes both statements atomically: either the pointages
+  // are deleted and the audit record is written, or neither change commits.
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM attendance'),
+    env.DB.prepare(
+      `INSERT INTO audit_logs
+       (actor_user_id,actor_name,action,entity_type,entity_id,details_json)
+       VALUES(?,?,?,?,?,?)`
+    ).bind(
+      auth?.id || null,
+      auth?.name || 'SYSTEM',
+      'attendance.cleared',
+      'attendance',
+      'ALL',
+      JSON.stringify({ deletedCount, clearedAt: now, source: 'ADMIN' })
+    )
+  ]);
+
+  return {
+    success: true,
+    deletedCount,
+    message: `${deletedCount} pointage(s) supprimé(s) avec succès. Le personnel, les comptes, les sessions et le journal d’audit ont été conservés.`
+  };
+}
+
+
+async function admSaveExpectedAbsences(env, p, auth) {
+  requireRole(auth, ['ADM']);
+  const date = normalizeDate(p.date || todayAlgiers());
+  if (!date || date < D1_START_DATE) fail(`La saisie D1 commence le ${D1_START_DATE}.`, 400);
+  if (date > todayAlgiers()) fail('Une date future ne peut pas être pointée.', 400);
+
+  const raw = Array.isArray(p.matricules) ? p.matricules : [];
+  const matricules = [...new Set(raw.map(x => String(x || '').trim()).filter(Boolean))];
+  if (!matricules.length) fail('Sélectionnez au moins un agent absent.');
+  if (matricules.length > 40) fail('Maximum autorisé : 40 agents par opération.');
+
+  const now = new Date().toISOString();
+  const inserts = [];
+  const alreadyAbsent = [];
+  const conflicts = [];
+
+  for (const suppliedMatricule of matricules) {
+    const employee = await getEmployee(env, suppliedMatricule);
+    if (!employee) {
+      conflicts.push({ matricule: suppliedMatricule, reason: 'Matricule introuvable dans la base du personnel.' });
+      continue;
+    }
+
+    const existing = await findAttendance(env, date, employee.matricule);
+    if (existing) {
+      if (existing.status === 'ABS' && String(existing.creator_role || '').toUpperCase() === 'ADM') {
+        alreadyAbsent.push(employee.matricule);
+      } else {
+        conflicts.push({
+          matricule: employee.matricule,
+          reason: `Un pointage existe déjà (${existing.status}) pour cette date. Aucun remplacement automatique n’a été effectué.`
+        });
+      }
+      continue;
+    }
+
+    inserts.push(env.DB.prepare(`INSERT INTO attendance
+      (attendance_date,matricule,status,nom_prenom_snapshot,fonction,aeroport,service,last_modified,username,creator_role)
+      VALUES(?,?,?,?,?,?,?,?,?,?)`)
+      .bind(date, employee.matricule, 'ABS', employee.nom_prenom, employee.fonction,
+        employee.aeroport, employee.service, now, auth.name, 'ADM'));
+  }
+
+  if (inserts.length) {
+    // One D1 batch keeps the selected absences together as a single operation.
+    await env.DB.batch(inserts);
+    await logAudit(env, auth, 'attendance.expected_list_absences_created', 'attendance', date, {
+      date, matricules: matricules.filter(m => !alreadyAbsent.includes(m) && !conflicts.some(c => c.matricule === m)),
+      insertedCount: inserts.length, source: 'ADM_EXPECTED_DAILY_LIST'
+    });
+  }
+
+  return {
+    success: true,
+    date,
+    insertedCount: inserts.length,
+    alreadyAbsentCount: alreadyAbsent.length,
+    conflicts,
+    message: `${inserts.length} absence(s) enregistrée(s). ${alreadyAbsent.length} déjà ABS. ${conflicts.length} conflit(s) non modifié(s).`
+  };
+}
+
+async function dispatch(action, p, auth, env) {
+  switch (action) {
+    case 'admSaveExpectedAbsences': requireRole(auth, ['ADM']); return admSaveExpectedAbsences(env, p, auth);
+    case 'admClearAllPointages': requireRole(auth, ['ADMIN']); return admClearAllPointages(env, p, auth);
+    case 'getPersonnelData': return personnelData(env, auth);
+    case 'getServices': requireRole(auth, ['ADMIN','ADM']); return services(env);
+    case 'admListManagers': requireRole(auth, ['ADM']); return admListManagers(env);
+    case 'admCreateManager': requireRole(auth, ['ADM']); return admCreateManager(env, p, auth);
+    case 'admDeleteManager': requireRole(auth, ['ADM']); return admDeleteManager(env, p, auth);
+    case 'admSetManagerStatus': requireRole(auth, ['ADM']); return admSetManagerStatus(env, p, auth);
+    case 'admResetManagerPassword': requireRole(auth, ['ADM']); return admResetManagerPassword(env, p, auth);
+    case 'admListModificationRequests': requireRole(auth, ['ADMIN','ADM']); return admListModificationRequests(env);
+    case 'admResolveModificationRequest': requireRole(auth, ['ADMIN','ADM']); return admResolveModificationRequest(env, p, auth);
+    case 'managerCreateModificationRequest': requireRole(auth, ['MANAGER']); return managerCreateModificationRequest(env, p, auth);
+    case 'getManagerAbsQueue': requireRole(auth, ['MANAGER']); return getManagerAbsQueue(env, p, auth);
+    case 'confirmManagerAbs': requireRole(auth, ['MANAGER']); return confirmManagerAbs(env, p, auth);
+    case 'admGetAbsenceWorkspace': requireRole(auth, ['ADM','MANAGER']); return admGetAbsenceWorkspace(env, p, auth);
+    case 'admValidateEntryReturn': requireRole(auth, ['ADM','MANAGER']); return admValidateEntryReturn(env, p, auth);
+    case 'admApproveEntryReturn': requireRole(auth, ['ADM','MANAGER']); return admApproveEntryReturn(env, p, auth);
+    case 'getDashboard': return dashboard(env, p.date, auth);
+    case 'saveAttendance': requireWrite(auth); return saveAttendance(env, p, auth);
+    case 'updateAttendance': requireWrite(auth); return updateAttendance(env, p, auth);
+    case 'deleteAttendance': requireWrite(auth); return deleteAttendance(env, p, auth);
+    case 'getAttendanceHistory': return attendanceHistory(env, p, auth);
+    case 'getReportData': return reportData(env, p, auth);
+    case 'adminListSessions': requireRole(auth, ['ADMIN']); return adminListSessions(env);
+    case 'adminCreateSession': requireRole(auth, ['ADMIN']); return adminCreateSession(env,p,auth);
+    case 'adminSetSessionStatus': requireRole(auth, ['ADMIN']); return adminSetSessionStatus(env,p,auth);
+    case 'adminSetSessionWritePermission': requireRole(auth, ['ADMIN']); return adminSetSessionWrite(env,p,auth);
+    case 'adminDeleteSession': requireRole(auth, ['ADMIN']); return adminDeleteSession(env,p,auth);
+    case 'adminResetSessionPassword': requireRole(auth, ['ADMIN']); return adminResetSessionPassword(env,p,auth);
+    default: fail(`Action « ${action} » pas encore migrée vers D1. Le système Google Sheets reste inchangé.`, 501);
+  }
+}
+async function personnelData(env, auth) {
+  let rows;
+  if (auth.role === 'MANAGER') {
+    rows = await env.DB.prepare(`SELECT matricule,nom_prenom,fonction,aeroport,service FROM personnel
+      WHERE active=1 AND LOWER(TRIM(COALESCE(service,'')))=LOWER(TRIM(?)) ORDER BY nom_prenom COLLATE NOCASE`).bind(auth.service).all();
+  } else {
+    rows = await env.DB.prepare('SELECT matricule,nom_prenom,fonction,aeroport,service FROM personnel WHERE active=1 ORDER BY nom_prenom').all();
+  }
+  const employees = (rows.results || []).map(r => ({ matricule:r.matricule, nomPrenom:r.nom_prenom, fonction:r.fonction||'', aeroport:r.aeroport||'', service:r.service||'' }));
+  return { employees, count: employees.length };
+}
+async function services(env) {
+  const r = await env.DB.prepare(`
+    SELECT DISTINCT TRIM(service) AS service
+    FROM personnel
+    WHERE service IS NOT NULL AND TRIM(service) <> ''
+    ORDER BY service COLLATE NOCASE
+  `).all();
+  return (r.results || []).map(x => x.service).filter(Boolean);
+}
+
+async function admListManagers(env) {
+  const r = await env.DB.prepare(`
+    SELECT session_name, service, status, password_hash
+    FROM app_users WHERE role = 'MANAGER'
+    ORDER BY session_name COLLATE NOCASE
+  `).all();
+  return (r.results || []).map(x => ({
+    name: x.session_name, service: x.service || '',
+    status: x.status || 'ACTIVE', passwordSet: !!x.password_hash
+  }));
+}
+
+async function admCreateManager(env, p, auth) {
+  const name = String(p.sessionName || '').trim();
+  const service = String(p.service || '').trim();
+  if (!name || name.length > 80 || norm(name) === 'admin') fail('Nom du Manager invalide.');
+  if (!service) fail('Veuillez choisir un service.');
+  const found = await env.DB.prepare(`SELECT 1 AS ok FROM personnel
+    WHERE active = 1 AND LOWER(TRIM(service)) = LOWER(TRIM(?)) LIMIT 1`).bind(service).first();
+  if (!found) fail('Service invalide : choisissez un service existant dans Personnel.');
+  const now = new Date().toISOString();
+  try {
+    await env.DB.prepare(`INSERT INTO app_users
+      (session_name, role, service, status, can_write, password_salt, password_hash, created_by, created_at, updated_at)
+      VALUES (?, 'MANAGER', ?, 'PENDING_PASSWORD_RESET', 0, NULL, NULL, ?, ?, ?)`)
+      .bind(name, service, auth.name, now, now).run();
+  } catch (e) {
+    if (/unique|constraint/i.test(e.message || '')) fail('Ce compte existe déjà.');
+    throw e;
+  }
+  const createdUser = await env.DB.prepare("SELECT id FROM app_users WHERE session_name=? COLLATE NOCASE AND role='MANAGER'").bind(name).first();
+  const activationCode = await issuePasswordResetCode(env, createdUser.id);
+  await logAudit(env, auth, 'manager.created', 'app_user', name, { service });
+  return { message: `Compte Manager créé et rattaché au service « ${service} ». Transmettez-lui le code temporaire pour choisir son premier mot de passe.`, activationCode, expiresInHours: 24 };
+}
+
+async function admDeleteManager(env, p, auth) {
+  const name = String(p.sessionName || '').trim();
+  if (!name) fail('Nom du Manager obligatoire.');
+  const user = await env.DB.prepare(`SELECT id, session_name FROM app_users
+    WHERE session_name = ? COLLATE NOCASE AND role = 'MANAGER'`).bind(name).first();
+  if (!user) fail('Manager introuvable.');
+  await logAudit(env, auth, 'manager.deleted', 'app_user', user.session_name, {});
+  await env.DB.prepare('DELETE FROM app_users WHERE id = ?').bind(user.id).run();
+  return { message: 'Compte Manager supprimé.' };
+}
+
+async function admSetManagerStatus(env, p, auth) {
+  const name = String(p.sessionName || '').trim();
+  if (!name) fail('Nom du Manager obligatoire.');
+  const user = await env.DB.prepare(`SELECT id, session_name FROM app_users
+    WHERE session_name = ? COLLATE NOCASE AND role = 'MANAGER'`).bind(name).first();
+  if (!user) fail('Manager introuvable.');
+  const status = p.active === true ? 'ACTIVE' : 'INACTIVE';
+  const now = new Date().toISOString();
+  await env.DB.prepare('UPDATE app_users SET status = ?, updated_at = ? WHERE id = ?')
+    .bind(status, now, user.id).run();
+  if (status === 'INACTIVE') await env.DB.prepare(
+    'UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').bind(now, user.id).run();
+  await logAudit(env, auth, 'manager.status.changed', 'app_user', user.session_name, { status });
+  return { message: status === 'ACTIVE' ? 'Compte Manager activé.' : 'Compte Manager désactivé. Son accès est bloqué.' };
+}
+
+async function admResetManagerPassword(env, p, auth) {
+  const name = String(p.sessionName || '').trim();
+  if (!name) fail('Nom du Manager obligatoire.');
+  const user = await env.DB.prepare(`SELECT id, session_name FROM app_users
+    WHERE session_name = ? COLLATE NOCASE AND role = 'MANAGER'`).bind(name).first();
+  if (!user) fail('Manager introuvable.');
+  const now = new Date().toISOString();
+  await env.DB.prepare(`UPDATE app_users SET password_salt = NULL, password_hash = NULL,
+    status = 'PENDING_PASSWORD_RESET', updated_at = ? WHERE id = ?`).bind(now, user.id).run();
+  await env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
+    .bind(now, user.id).run();
+  const activationCode = await issuePasswordResetCode(env, user.id);
+  await logAudit(env, auth, 'manager.password.reset', 'app_user', user.session_name, {});
+  return { message: 'Mot de passe réinitialisé. Transmettez le code temporaire au Manager pour définir un nouveau mot de passe.', activationCode, expiresInHours: 24 };
+}
+
+async function admListModificationRequests(env) {
+  const r = await env.DB.prepare(`SELECT id, request_date, matricule, nom_prenom, service,
+    manager_name, reason, status FROM modification_requests
+    ORDER BY COALESCE(requested_at, request_date) DESC, rowid DESC`).all();
+  return (r.results || []).map(x => ({ id: x.id, date: x.request_date || '',
+    matricule: x.matricule || '', nomPrenom: x.nom_prenom || '', service: x.service || '',
+    manager: x.manager_name || '', reason: x.reason || '', status: x.status || '' }));
+}
+
+async function admResolveModificationRequest(env, p, auth) {
+  const id = String(p.id || '').trim();
+  if (!id) fail('Identifiant de la demande obligatoire.');
+  const row = await env.DB.prepare('SELECT id, status FROM modification_requests WHERE id = ?').bind(id).first();
+  if (!row) fail('Demande introuvable.', 404);
+  if (String(row.status || '').toUpperCase() !== 'EN ATTENTE') return { message: 'Demande déjà traitée.' };
+  const now = new Date().toISOString();
+  await env.DB.prepare(`UPDATE modification_requests SET status = 'TRAITÉ', processed_by = ?,
+    processed_at = ? WHERE id = ? AND status = 'EN ATTENTE'`).bind(auth.name, now, id).run();
+  await logAudit(env, auth, 'modification_request.resolved', 'modification_request', id, {});
+  return { message: 'Demande clôturée. Effectuez toute correction nécessaire dans les pointages.' };
+}
+
+async function managerCreateModificationRequest(env, p, auth) {
+  const date = normalizeDate(p.date || todayAlgiers());
+  const matricule = String(p.matricule || '').trim();
+  const reason = String(p.reason || '').trim();
+  if (!matricule || reason.length < 5) fail('Motif obligatoire (5 caractères minimum).');
+  if (!auth.service) fail('Aucun service n’est affecté à ce compte Manager. Contactez ADMIN.', 403);
+  const employee = await getEmployee(env, matricule);
+  if (!employee || norm(employee.service) !== norm(auth.service)) fail('Employé hors du service affecté.', 403);
+  const attendance = await env.DB.prepare('SELECT id FROM attendance WHERE attendance_date = ? AND matricule = ?')
+    .bind(date, matricule).first();
+  if (!attendance) fail('Aucun pointage trouvé pour cet employé à cette date.');
+  const id = crypto.randomUUID(), now = new Date().toISOString();
+  await env.DB.prepare(`INSERT INTO modification_requests
+    (id, request_date, matricule, nom_prenom, service, manager_name, reason, status, requested_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'EN ATTENTE', ?)`).bind(id, date, matricule,
+      employee.nom_prenom, employee.service, auth.name, reason, now).run();
+  await logAudit(env, auth, 'modification_request.created', 'modification_request', id, { date, matricule });
+  return { message: 'Demande transmise à la session ADM.' };
+}
+function normalizeMatriculeD1(value) { return String(value ?? '').replace(/\D/g, ''); }
+function sameService(a, b) { return norm(a) === norm(b); }
+async function managerEmployee(env, auth, matricule) {
+  const employee = await getEmployee(env, matricule);
+  if (!employee) fail('Matricule introuvable dans le personnel actif.', 404);
+  if (auth.role === 'ADM' || auth.role === 'ADMIN') return employee;
+  if (!auth.service) fail('Aucun service n’est affecté à cette session Manager.', 403);
+  if (!sameService(employee.service, auth.service)) fail('Cet agent n’appartient pas au service affecté à ce Manager.', 403);
+  return employee;
+}
+async function managerAttendanceRows(env, auth, throughDate) {
+  const isAdm = auth.role === 'ADM' || auth.role === 'ADMIN';
+  const sql = `
+    SELECT a.*, p.nom_prenom AS p_nom_prenom, p.fonction AS p_fonction,
+           p.aeroport AS p_aeroport, p.service AS p_service
+    FROM attendance a
+    LEFT JOIN personnel p ON p.matricule = a.matricule
+    WHERE ${isAdm ? '1=1' : "LOWER(TRIM(COALESCE(p.service,a.service,''))) = LOWER(TRIM(?))"}
+      AND a.attendance_date <= ?
+    ORDER BY a.attendance_date, a.matricule
+  `;
+  const stmt = isAdm ? env.DB.prepare(sql).bind(throughDate) : env.DB.prepare(sql).bind(auth.service, throughDate);
+  const r = await stmt.all();
+  return r.results || [];
+}
+function rowOwnerRole(row) { return String(row.creator_role || 'ENTRY').trim().toUpperCase(); }
+function managerHistoryShape(r) {
+  return {
+    date:r.attendance_date, matricule:r.matricule,
+    nomPrenom:r.p_nom_prenom || r.nom_prenom_snapshot || '',
+    fonction:r.p_fonction || r.fonction || '',
+    aeroport:r.p_aeroport || r.aeroport || '',
+    service:r.p_service || r.service || '', statut:r.status,
+    dateHeure:r.last_modified || '', session:r.username || '',
+    utilisateur:r.username || '', roleCreateur:r.creator_role || 'ENTRY',
+    statutManager:r.manager_status || '', dateRetour:r.return_date || '',
+    manager:r.manager_name || '', absenceType:r.absence_type || '',
+    typeValidated:!!r.absence_type_validated_at,
+    typeValidatedAt:r.absence_type_validated_at || '',
+    typeValidatedBy:r.manager_name || '',
+    returnValidated:!!r.return_validated_at,
+    returnValidatedAt:r.return_validated_at || '',
+    returnValidatedBy:r.return_validation_session || '',
+    returnDate:r.return_date || '', returnValidationSession:r.return_validation_session || ''
+  };
+}
+async function admGetAbsenceWorkspace(env, p, auth) {
+  const date = normalizeDate(p.date || todayAlgiers());
+  if (!date) fail('Date invalide.');
+  const rows = await managerAttendanceRows(env, auth, date);
+  const peopleByMat = new Map();
+  const absByMat = new Map();
+  const impByMat = new Map();
+  for (const r of rows) {
+    const mat = normalizeMatriculeD1(r.matricule);
+    if (!mat) continue;
+    if (r.status === 'ABS' && rowOwnerRole(r) === 'ADM') {
+      if (!absByMat.has(mat)) absByMat.set(mat, []);
+      absByMat.get(mat).push(r);
+    }
+    if (r.status === 'IMP' && rowOwnerRole(r) === 'ENTRY') {
+      if (!impByMat.has(mat)) impByMat.set(mat, []);
+      impByMat.get(mat).push(r);
+    }
+  }
+  const absences = [];
+  for (const [mat, absencesForPerson] of absByMat.entries()) {
+    absencesForPerson.sort((a,b)=>a.attendance_date.localeCompare(b.attendance_date));
+    const returns = (impByMat.get(mat) || []).sort((a,b)=>a.attendance_date.localeCompare(b.attendance_date));
+    for (let i=0;i<absencesForPerson.length;i++) {
+      const a = absencesForPerson[i];
+      const nextAbs = absencesForPerson[i+1]?.attendance_date || '9999-12-31';
+      const ret = returns.find(x => x.attendance_date > a.attendance_date && x.attendance_date < nextAbs);
+      const isDirectReturn = a.absence_type === 'Retour sans passer par la réception' && !!a.return_validated_at && a.manager_status === 'PRESENT_ON_SITE' && !!a.return_date;
+      const returnDate = a.return_date || ret?.attendance_date || '';
+      const endDate = returnDate ? shiftIsoDate(returnDate, -1) : '';
+      const sameDayReturn = !!returnDate && normalizeDate(returnDate) === normalizeDate(a.attendance_date);
+      absences.push({
+        startDate:sameDayReturn ? '' : a.attendance_date,
+        endDate:sameDayReturn ? '' : endDate,
+        returnDate,
+        directReturn:a.absence_type === 'Retour sans passer par la réception' && !!a.return_validated_at && a.manager_status === 'PRESENT_ON_SITE' && !!a.return_date,
+        matricule:a.matricule, name:a.p_nom_prenom || a.nom_prenom_snapshot || '',
+        absenceType:a.absence_type || '',
+        typeValidated:!!a.absence_type_validated_at,
+        typeValidatedAt:a.absence_type_validated_at || '',
+        typeValidatedBy:a.manager_name || '',
+        returnValidated:!!a.return_validated_at,
+        returnValidatedAt:a.return_validated_at || '',
+        returnValidatedBy:a.return_validation_session || ''
+      });
+    }
+  }
+  absences.sort((a,b)=>b.startDate.localeCompare(a.startDate));
+  const presence = rows.filter(r=>r.attendance_date===date).map(managerHistoryShape);
+  const directReturnSources=new Map();
+  for(const r of rows){
+    const direct =
+      r.absence_type==='Retour sans passer par la réception' &&
+      !!r.return_validated_at &&
+      r.manager_status==='PRESENT_ON_SITE' &&
+      !!r.return_date;
+    const returnDate=normalizeDate(r.return_date||'');
+    if(!direct || returnDate!==date) continue;
+    const key=normalizeMatriculeD1(r.matricule);
+    const previous=directReturnSources.get(key);
+    if(!previous || r.attendance_date<previous.attendance_date) directReturnSources.set(key,r);
+  }
+
+  for(const r of directReturnSources.values()){
+    const returnDate=normalizeDate(r.return_date);
+    const directMeta={
+      _directReturn:true,
+      directReturn:true,
+      absenceStartDate:normalizeDate(r.attendance_date) === returnDate ? '' : normalizeDate(r.attendance_date),
+      absenceEndDate:normalizeDate(r.attendance_date) === returnDate ? '' : shiftIsoDate(returnDate,-1),
+      returnDate,
+      dateRetour:returnDate,
+      statutOrigine:'Absent',
+      statutManager:'PRESENT_ON_SITE',
+      returnValidated:true,
+      returnValidatedAt:r.return_validated_at,
+      returnValidatedBy:r.return_validation_session||'',
+      absenceType:r.absence_type||''
+    };
+    const existingPresence=presence.find(x=>
+      normalizeMatriculeD1(x.matricule)===normalizeMatriculeD1(r.matricule)
+    );
+    if(existingPresence) Object.assign(existingPresence,directMeta,{statut:'OK'});
+    else presence.push({...managerHistoryShape(r),date:returnDate,statut:'OK',...directMeta});
+  }
+
+  // If duplicate source records exist, never emit duplicate direct-return rows.
+  const uniquePresence=[], seenPresence=new Set();
+  const directReturnKeys=new Set(directReturnSources.keys());
+  for(const row of presence){
+    const key=`${normalizeMatriculeD1(row.matricule)}|${normalizeDate(row.date)}`;
+    const belongsToDirectReturn=directReturnKeys.has(normalizeMatriculeD1(row.matricule)) &&
+      normalizeDate(row.date)===date;
+    if((row.directReturn===true || belongsToDirectReturn) && seenPresence.has(key)) continue;
+    if(row.directReturn===true || belongsToDirectReturn) seenPresence.add(key);
+    uniquePresence.push(row);
+  }
+  return { absences, presence:uniquePresence };
+}
+function shiftIsoDate(value, days) {
+  const d = new Date(`${value}T00:00:00.000Z`);
+  d.setUTCDate(d.getUTCDate()+days);
+  return d.toISOString().slice(0,10);
+}
+async function getManagerAbsQueue(env, p, auth) {
+  const date = normalizeDate(p.date || todayAlgiers());
+  const rows = await managerAttendanceRows(env, auth, date);
+  const absences = rows.filter(r=>r.status==='ABS' && rowOwnerRole(r)==='ADM');
+  const out=[];
+  for (const a of absences) {
+    const mat = normalizeMatriculeD1(a.matricule);
+    const nextAbs = absences.filter(x=>normalizeMatriculeD1(x.matricule)===mat && x.attendance_date>a.attendance_date)
+      .map(x=>x.attendance_date).sort()[0] || '9999-12-31';
+    const entryReturn = rows.filter(x=>normalizeMatriculeD1(x.matricule)===mat && x.status==='IMP' && rowOwnerRole(x)==='ENTRY' && x.attendance_date>a.attendance_date && x.attendance_date<nextAbs)
+      .sort((x,y)=>x.attendance_date.localeCompare(y.attendance_date))[0];
+    out.push({
+      date:a.attendance_date, matricule:a.matricule,
+      nomPrenom:a.p_nom_prenom || a.nom_prenom_snapshot || '',
+      service:a.p_service || a.service || auth.service,
+      managerStatus:entryReturn?'PRESENT_ON_SITE':(a.manager_status || ''),
+      returnDate:entryReturn?.attendance_date || a.return_date || '',
+      returnSource:entryReturn?'ENTRY':(a.return_date?'MANAGER':''),
+      returnMarker:entryReturn?'IMP':'', manager:a.manager_name || ''
+    });
+  }
+  return out;
+}
+async function confirmManagerAbs(env, p, auth) {
+  const date=normalizeDate(p.date || ''), matricule=String(p.matricule || '').trim();
+  const choice=String(p.managerStatus || 'ABSENCE_CONFIRMED').toUpperCase();
+  const returnDate=normalizeDate(p.returnDate || '');
+  if(!date || !matricule) fail('Date et matricule obligatoires.');
+  if(!['ABSENCE_CONFIRMED','PRESENT_ON_SITE'].includes(choice)) fail('Choix Manager invalide.');
+  if(choice==='PRESENT_ON_SITE' && !returnDate) fail('Veuillez saisir la date de retour sur site.');
+  if(choice==='PRESENT_ON_SITE' && returnDate<date) fail('La date de retour ne peut pas précéder la date d’absence.');
+  if(date < D1_START_DATE) fail(`Les traitements D1 commencent le ${D1_START_DATE}.`, 400);
+  const employee=await managerEmployee(env,auth,matricule);
+  const absence=await env.DB.prepare(`SELECT * FROM attendance WHERE attendance_date=? AND matricule=? AND status='ABS' AND UPPER(COALESCE(creator_role,'ENTRY'))='ADM'`)
+    .bind(date,employee.matricule).first();
+  if(!absence) fail('Aucune absence ABS créée par ADM trouvée pour cet employé à cette date.');
+  const now=new Date().toISOString();
+  await env.DB.prepare(`UPDATE attendance SET manager_status=?, return_date=?, manager_name=?, manager_processed_at=?, manager_observations=? WHERE id=?`)
+    .bind(choice,choice==='PRESENT_ON_SITE'?returnDate:null,auth.name,now,String(p.observations||''),absence.id).run();
+  let inserted=0;
+  if(choice==='PRESENT_ON_SITE') {
+    for(let cursor=shiftIsoDate(date,1);cursor<returnDate;cursor=shiftIsoDate(cursor,1)) {
+      const exists=await env.DB.prepare('SELECT id FROM attendance WHERE attendance_date=? AND matricule=?').bind(cursor,employee.matricule).first();
+      if(exists) continue;
+      await env.DB.prepare(`INSERT INTO attendance
+        (attendance_date,matricule,status,nom_prenom_snapshot,fonction,aeroport,service,last_modified,username,creator_role,manager_status,manager_name,manager_processed_at)
+        VALUES(?,?,'ABS',?,?,?,?,?,?,'MANAGER','ABSENCE_CONFIRMED',?,?)`)
+        .bind(cursor,employee.matricule,employee.nom_prenom,employee.fonction||'',employee.aeroport||'',employee.service||'',now,`MANAGER:${auth.name}`,auth.name,now).run();
+      inserted++;
+    }
+  }
+  await logAudit(env,auth,'manager.absence.confirmed','attendance',`${date}:${employee.matricule}`,{choice,returnDate,interveningAbsencesInserted:inserted});
+  return {message:choice==='PRESENT_ON_SITE'?`Retour sur site enregistré. ${inserted} journée(s) d’absence ajoutée(s) sans écraser les pointages existants.`:'Absence confirmée avec succès.'};
+}
+async function admValidateEntryReturn(env, p, auth) {
+  const start=normalizeDate(p.absenceDate || ''), matricule=String(p.matricule || '').trim();
+  const type=String(p.absenceType || '').trim();
+  const allowed=['Prolongation Accordée','Maladie','Absence irrégulière','Formation/mission','Retour sans passer par la réception'];
+  if(!start || !matricule || !allowed.includes(type)) fail('Données de classification invalides.');
+  const employee=await managerEmployee(env,auth,matricule);
+  const row=await env.DB.prepare(`SELECT * FROM attendance WHERE attendance_date=? AND matricule=? AND status='ABS' AND UPPER(COALESCE(creator_role,'ENTRY'))='ADM'`)
+    .bind(start,employee.matricule).first();
+  if(!row) fail('Enregistrement ABS d’origine introuvable.');
+  const now=new Date().toISOString();
+  // La validation du type classe uniquement l'absence.
+  // Elle ne constitue JAMAIS une déclaration de retour ni une validation du retour,
+  // même si le type choisi est « Retour sans passer par la réception ».
+  await env.DB.prepare(`UPDATE attendance
+    SET absence_type=?, absence_type_validated_at=?, manager_name=?, manager_processed_at=?
+    WHERE id=?`)
+    .bind(type,now,auth.name,now,row.id).run();
+  await logAudit(env,auth,'manager.absence.type.validated','attendance',row.id,{
+    type,
+    returnValidated:false,
+    directReturn:false
+  });
+  return {
+    message:'Type d’absence enregistré et validé. Le retour reste distinct et non validé.',
+    typeValidated:true,
+    typeValidatedAt:now,
+    typeValidatedBy:auth.name,
+    returnValidated:false,
+    directReturn:false
+  };
+}
+async function admApproveEntryReturn(env, p, auth) {
+  const start=normalizeDate(p.absenceDate || '');
+  const matricule=String(p.matricule || '').trim();
+  if(!start || !matricule) fail('Date d’absence et matricule obligatoires.');
+
+  const employee=await managerEmployee(env,auth,matricule);
+  let absence=await env.DB.prepare(`SELECT * FROM attendance
+    WHERE attendance_date=? AND matricule=?
+      AND (
+        (status='ABS' AND UPPER(COALESCE(creator_role,'ENTRY'))='ADM')
+        OR
+        (status='OK' AND return_validated_at IS NOT NULL AND return_date=?)
+      )
+    ORDER BY CASE WHEN status='ABS' THEN 0 ELSE 1 END
+    LIMIT 1`)
+    .bind(start,employee.matricule,start).first();
+
+  if(!absence) fail('Enregistrement ABS d’origine introuvable.');
+
+  if(absence.status==='OK' && absence.return_validated_at && normalizeDate(absence.return_date)===start) {
+    return {
+      message:'Retour sur site déjà enregistré pour cette journée.',
+      returnValidated:true,
+      returnDate:absence.return_date,
+      alreadyValidated:true,
+      sameDayAbsenceAndReturn:true
+    };
+  }
+
+  if(!absence.absence_type_validated_at) {
+    fail('Veuillez d’abord valider le type d’absence.');
+  }
+
+  const absenceType=String(absence.absence_type || '').trim();
+  const isDirectReturn=absenceType==='Retour sans passer par la réception';
+  let entryReturn=null;
+  let returnDate='';
+
+  if(isDirectReturn) {
+    // Exception: this type is validated directly by the Manager, without an ENTRY IMP marker.
+    returnDate=todayAlgiers();
+  } else {
+    // For every other absence type, ENTRY must first record IMP.
+    // The Manager validates that exact IMP row; the original ADM ABS row remains intact.
+    const nextAbs=await env.DB.prepare(`SELECT MIN(attendance_date) AS next_date
+      FROM attendance
+      WHERE matricule=? AND status='ABS'
+        AND UPPER(COALESCE(creator_role,'ENTRY'))='ADM'
+        AND attendance_date>?`)
+      .bind(employee.matricule,start).first();
+
+    entryReturn=await env.DB.prepare(`SELECT * FROM attendance
+      WHERE matricule=? AND status='IMP'
+        AND UPPER(COALESCE(creator_role,'ENTRY'))='ENTRY'
+        AND attendance_date>=?
+        AND (? IS NULL OR attendance_date<?)
+      ORDER BY attendance_date ASC
+      LIMIT 1`)
+      .bind(employee.matricule,start,nextAbs?.next_date||null,nextAbs?.next_date||'').first();
+
+    if(!entryReturn) {
+      fail('Aucun pointage IMP de la session ENTRY trouvé après cette absence. L’agent doit d’abord être enregistré IMP par ENTRY.');
+    }
+    returnDate=normalizeDate(entryReturn.attendance_date);
+  }
+
+  if(!returnDate || returnDate<start) {
+    fail('La date de retour ne peut pas précéder la date de début de l’absence.');
+  }
+
+  if(absence.return_validated_at) {
+    return {
+      message:'Ce retour est déjà validé.',
+      returnValidated:true,
+      returnDate:absence.return_date || returnDate,
+      alreadyValidated:true
+    };
+  }
+
+  const now=new Date().toISOString();
+
+  if(isDirectReturn && returnDate===start) {
+    // Same-day direct return: keep the existing special case (ABS becomes OK).
+    await env.DB.prepare(`UPDATE attendance SET
+      status='OK',
+      return_validated_at=?, return_validation_session=?, return_date=?,
+      manager_status='PRESENT_ON_SITE', manager_name=?, manager_processed_at=?,
+      last_modified=?, username=?, creator_role='MANAGER', absence_type=?
+      WHERE id=?`)
+      .bind(now,auth.name,returnDate,auth.name,now,now,`MANAGER:${auth.name}`,
+        absenceType,absence.id).run();
+  } else if(isDirectReturn) {
+    // Direct return on a later day: keep source ABS and add/update today's OK presence.
+    const todayRow=await env.DB.prepare(
+      'SELECT * FROM attendance WHERE attendance_date=? AND matricule=?'
+    ).bind(returnDate,employee.matricule).first();
+
+    if(todayRow) {
+      await env.DB.prepare(`UPDATE attendance SET
+        status='OK',
+        manager_status='PRESENT_ON_SITE', manager_name=?, manager_processed_at=?,
+        last_modified=?, return_validated_at=?, return_validation_session=?,
+        return_date=?, absence_type=?
+        WHERE id=?`)
+        .bind(auth.name,now,now,now,auth.name,returnDate,absenceType,todayRow.id).run();
+    } else {
+      await env.DB.prepare(`INSERT INTO attendance
+        (attendance_date,matricule,status,nom_prenom_snapshot,fonction,aeroport,service,
+         last_modified,username,creator_role,manager_status,manager_name,manager_processed_at,
+         return_validated_at,return_validation_session,return_date,absence_type)
+        VALUES(?,?,'OK',?,?,?,?,?,?,'MANAGER','PRESENT_ON_SITE',?,?,?,?,?,?)`)
+        .bind(returnDate,employee.matricule,employee.nom_prenom,employee.fonction||'',
+          employee.aeroport||'',employee.service||'',now,`MANAGER:${auth.name}`,
+          auth.name,now,now,auth.name,returnDate,absenceType).run();
+    }
+  } else {
+    // Other absence types: convert ENTRY's IMP to OK only after Manager approval.
+    await env.DB.prepare(`UPDATE attendance SET
+      status='OK',
+      manager_status='PRESENT_ON_SITE',
+      manager_name=?, manager_processed_at=?,
+      last_modified=?, return_validated_at=?, return_validation_session=?,
+      return_date=?
+      WHERE id=? AND status='IMP'`)
+      .bind(auth.name,now,now,now,auth.name,returnDate,entryReturn.id).run();
+  }
+
+  // Keep the original ADM ABS record and attach the validated return metadata.
+  if(!(isDirectReturn && returnDate===start)) {
+    await env.DB.prepare(`UPDATE attendance SET
+      return_validated_at=?, return_validation_session=?, return_date=?,
+      manager_status='PRESENT_ON_SITE', manager_name=?, manager_processed_at=?
+      WHERE id=?`)
+      .bind(now,auth.name,returnDate,auth.name,now,absence.id).run();
+  }
+
+  await logAudit(env,auth,'manager.return.validated','attendance',absence.id,{
+    returnDate,
+    absenceStartDate:start,
+    sameDayAbsenceAndReturn:returnDate===start,
+    absenceType,
+    returnSource:isDirectReturn?'MANAGER_DIRECT':'ENTRY_IMP',
+    entryReturnId:entryReturn?.id||null
+  });
+
+  return {
+    message:isDirectReturn
+      ? (returnDate===start
+          ? `Retour validé le ${returnDate}. Le statut ABS de cette journée a été remplacé par Présent (OK).`
+          : `Retour validé le ${returnDate}. Les jours d’absence précédents restent ABS et la présence du jour est enregistrée OK.`)
+      : `Retour validé par le Manager le ${returnDate}. Le pointage IMP de ENTRY est devenu Présent (OK) et le سجل ABS الأصلي محفوظ.`,
+    returnValidated:true,
+    returnDate,
+    sameDayAbsenceAndReturn:returnDate===start,
+    returnSource:isDirectReturn?'MANAGER_DIRECT':'ENTRY_IMP',
+    convertedImprevuToPresent:!isDirectReturn
+  };
+}
+
+async function getEmployee(env, matricule) {
+  return env.DB.prepare('SELECT matricule,nom_prenom,fonction,aeroport,service FROM personnel WHERE matricule=? AND active=1').bind(String(matricule).trim()).first();
+}
+async function assertManagerEmployee(env, auth, matricule) {
+  if (auth.role !== 'MANAGER') return;
+  await managerEmployee(env, auth, matricule);
+}
+async function findAttendance(env,date,matricule) {
+  return env.DB.prepare('SELECT * FROM attendance WHERE attendance_date=? AND matricule=?').bind(date,matricule).first();
+}
+function canOwnRecord(auth, row, verb) {
+  if (auth.role === 'ADMIN') return;
+  const ownerRole = String(row.creator_role || 'ENTRY').toUpperCase();
+  const owner = norm(row.username);
+  if ((auth.role === 'ADM' && ownerRole === 'ENTRY') || (auth.role === 'ENTRY' && ownerRole === 'ADM')) fail(`${verb} refusée : les pointages de l'autre type de session sont en lecture seule.`,403);
+  if (auth.role !== ownerRole || norm(auth.name) !== owner) fail(`${verb} refusée : seule la session qui a créé ce pointage peut le modifier ou le supprimer.`,403);
+}
+async function hasOpenAdmAbsence(env, matricule, date) {
+  // La dernière absence ADM antérieure ou égale à la date de saisie est la référence.
+  const absence = await env.DB.prepare(`SELECT * FROM attendance
+    WHERE matricule=? AND status='ABS'
+      AND UPPER(COALESCE(creator_role,'ENTRY'))='ADM'
+      AND attendance_date<=?
+    ORDER BY attendance_date DESC LIMIT 1`).bind(matricule,date).first();
+  if (!absence) return false;
+
+  // Un retour validé par ADM/Manager ferme l'absence à compter de sa date de reprise.
+  const validatedReturnDate = normalizeDate(absence.return_date || '');
+  if (absence.return_validated_at && validatedReturnDate && date >= validatedReturnDate) return false;
+  if (absence.manager_status === 'PRESENT_ON_SITE' && validatedReturnDate && date >= validatedReturnDate) return false;
+
+  // Un IMP saisi par ENTRY après le début de l'absence constitue le marqueur de retour.
+  // Dès le lendemain de ce marqueur, l'absence n'est plus ouverte.
+  const entryReturn = await env.DB.prepare(`SELECT attendance_date FROM attendance
+    WHERE matricule=? AND status='IMP'
+      AND UPPER(COALESCE(creator_role,'ENTRY'))='ENTRY'
+      AND attendance_date>? AND attendance_date<?
+    ORDER BY attendance_date ASC LIMIT 1`).bind(matricule,absence.attendance_date,date).first();
+  if (entryReturn) return false;
+
+  // Une nouvelle absence ADM remplace la précédente ; la requête ci-dessus
+  // sélectionne déjà la plus récente.
+  return date > absence.attendance_date;
+}
+
+async function saveAttendance(env,p,auth) {
+  const matricule=String(p.matricule||'').trim(), date=normalizeDate(p.date||todayAlgiers());
+  let status=String(p.statut||'').toUpperCase();
+  if(date < D1_START_DATE) fail(`La saisie D1 commence le ${D1_START_DATE}. Les dates antérieures ne sont pas autorisées.`, 400);
+  if(!matricule) fail('Matricule obligatoire.');
+  if(!['ABS','IMP','OK'].includes(status)) fail('Statut invalide. Valeurs autorisées : ABS, IMP, OK.');
+  if(status==='ABS' && auth.role!=='ADM') fail('Le statut ABS est réservé exclusivement aux sessions ADM.',403);
+  const employee=await getEmployee(env,matricule); if(!employee) fail('Matricule introuvable dans la base du personnel.');
+
+  // Sécurité métier : un agent encore en absence ADM ne peut pas être enregistré OK.
+  // La tentative Présent est automatiquement convertie en Imprévu au moment de la sauvegarde.
+  let autoConvertedToImprevu=false;
+  if(status==='OK' && await hasOpenAdmAbsence(env,employee.matricule,date)){
+    status='IMP';
+    autoConvertedToImprevu=true;
+  }
+
+  const existing=await findAttendance(env,date,matricule), now=new Date().toISOString();
+  if(existing){
+    if(date!==todayAlgiers()) fail('Modification refusée : seuls les pointages du jour peuvent être modifiés.');
+    canOwnRecord(auth,existing,'Modification');
+    await env.DB.prepare(`UPDATE attendance SET status=?,nom_prenom_snapshot=?,fonction=?,aeroport=?,service=?,last_modified=?,username=?,creator_role=? WHERE id=?`)
+      .bind(status,employee.nom_prenom,employee.fonction,employee.aeroport,employee.service,now,auth.name,auth.role,existing.id).run();
+    await logAudit(env,auth,'attendance.updated','attendance',existing.id,{date,matricule,status});
+    return {success:true,action:'updated',status,autoConvertedToImprevu,
+      message:autoConvertedToImprevu
+        ? 'Agent toujours en absence : le statut Présent a été automatiquement converti en Imprévu.'
+        : 'Le pointage du jour a été mis à jour.'};
+  }
+  await env.DB.prepare(`INSERT INTO attendance(attendance_date,matricule,status,nom_prenom_snapshot,fonction,aeroport,service,last_modified,username,creator_role)
+    VALUES(?,?,?,?,?,?,?,?,?,?)`).bind(date,employee.matricule,status,employee.nom_prenom,employee.fonction,employee.aeroport,employee.service,now,auth.name,auth.role).run();
+  await logAudit(env,auth,'attendance.created','attendance',`${date}:${matricule}`,{date,matricule,status});
+  return {success:true,action:'created',status,autoConvertedToImprevu,
+    message:autoConvertedToImprevu
+      ? 'Agent toujours en absence : le statut Présent a été automatiquement converti en Imprévu.'
+      : 'Pointage enregistré avec succès.'};
+}
+async function updateAttendance(env,p,auth) {
+  const matricule=String(p.matricule||'').trim(),date=normalizeDate(p.date||''),status=String(p.statut||'').toUpperCase();
+  if(!matricule||!date) fail('Matricule et date obligatoires.');
+  if(date!==todayAlgiers()) fail('Modification refusée : seuls les pointages du jour sont modifiables.');
+  if(!['ABS','IMP','OK'].includes(status)) fail('Statut invalide.');
+  if(status==='ABS'&&auth.role!=='ADM') fail('Le statut ABS est réservé exclusivement aux sessions ADM.',403);
+  const row=await findAttendance(env,date,matricule); if(!row) fail('Pointage du jour introuvable pour ce matricule.');
+  canOwnRecord(auth,row,'Modification');
+  await env.DB.prepare('UPDATE attendance SET status=?,last_modified=?,username=? WHERE id=?').bind(status,new Date().toISOString(),auth.name,row.id).run();
+  await logAudit(env,auth,'attendance.status.updated','attendance',row.id,{status});
+  return {success:true,message:'Le pointage du jour a été modifié avec succès.'};
+}
+async function deleteAttendance(env,p,auth) {
+  const matricule=String(p.matricule||'').trim(),date=normalizeDate(p.date||'');
+  if(!matricule||!date) fail('Matricule et date obligatoires.');
+  if(date!==todayAlgiers()) fail('Suppression refusée : seuls les pointages du jour sont supprimables.');
+  const row=await findAttendance(env,date,matricule); if(!row) fail('Pointage du jour introuvable pour ce matricule.');
+  canOwnRecord(auth,row,'Suppression');
+  await env.DB.prepare('DELETE FROM attendance WHERE id=?').bind(row.id).run();
+  await logAudit(env,auth,'attendance.deleted','attendance',row.id,{date,matricule});
+  return {success:true,message:'Le pointage du jour a été supprimé.'};
+}
+async function attendanceHistory(env,filters,auth) {
+  const where=[], binds=[];
+  const date=normalizeDate(filters.date||'');
+  if(date){where.push("(a.attendance_date=? OR (a.manager_status='PRESENT_ON_SITE' AND a.return_date=?))");binds.push(date,date);}
+  if(filters.dateFrom){where.push("(a.attendance_date>=? OR (a.manager_status='PRESENT_ON_SITE' AND a.return_date>=?))");binds.push(normalizeDate(filters.dateFrom),normalizeDate(filters.dateFrom));}
+  if(filters.dateTo){where.push("(a.attendance_date<=? OR (a.manager_status='PRESENT_ON_SITE' AND a.return_date<=?))");binds.push(normalizeDate(filters.dateTo),normalizeDate(filters.dateTo));}
+  if(filters.matricule){where.push('a.matricule=?');binds.push(String(filters.matricule));}
+  if(filters.service){where.push('p.service LIKE ?');binds.push(`%${filters.service}%`);}
+  if(filters.aeroport){where.push('p.aeroport LIKE ?');binds.push(`%${filters.aeroport}%`);}
+  if(filters.statut){where.push('a.status=?');binds.push(String(filters.statut).toUpperCase());}
+  if(auth.role==='MANAGER'){
+    where.push("LOWER(TRIM(COALESCE(p.service,a.service,'')))=LOWER(TRIM(?))");binds.push(auth.service);
+  }
+  if(auth.role==='ENTRY') where.push("a.status<>'ABS'");
+
+  const sql=`SELECT a.*,p.nom_prenom,p.fonction,p.aeroport AS p_aeroport,p.service AS p_service,
+    CASE WHEN a.status='ABS' THEN (
+      SELECT MIN(x.attendance_date) FROM attendance x
+      WHERE x.matricule=a.matricule AND x.status='IMP'
+        AND UPPER(COALESCE(x.creator_role,'ENTRY'))='ENTRY'
+        AND x.attendance_date>a.attendance_date
+        AND x.attendance_date < COALESCE((
+          SELECT MIN(y.attendance_date) FROM attendance y
+          WHERE y.matricule=a.matricule AND y.status='ABS'
+            AND UPPER(COALESCE(y.creator_role,'ENTRY'))='ADM'
+            AND y.attendance_date>a.attendance_date
+        ),'9999-12-31')
+    ) ELSE NULL END AS linked_return_date
+    FROM attendance a LEFT JOIN personnel p ON p.matricule=a.matricule
+    ${where.length?'WHERE '+where.join(' AND '):''}
+    ORDER BY a.attendance_date DESC,a.nom_prenom_snapshot COLLATE NOCASE`;
+  const rows=await env.DB.prepare(sql).bind(...binds).all();
+  const sourceRows=rows.results||[];
+
+  // Keep the original absence rows in history, but do not also show each
+  // source ABS row as a second/third "return" on the return day.
+  const shaped=sourceRows
+    .filter(r=>!(date &&
+      normalizeDate(r.attendance_date)!==date &&
+      r.absence_type==='Retour sans passer par la réception' &&
+      !!r.return_validated_at &&
+      r.manager_status==='PRESENT_ON_SITE' &&
+      normalizeDate(r.return_date)===date))
+    .map(r=>{
+      const explicitManagerReturn=
+        r.absence_type==='Retour sans passer par la réception' &&
+        !!r.return_validated_at &&
+        r.manager_status==='PRESENT_ON_SITE' &&
+        !!r.return_date;
+      const validatedReturn=!!r.return_validated_at && !!r.return_date;
+      const linkedReturnDate=r.status==='ABS'
+        ? (explicitManagerReturn||validatedReturn ? r.return_date : (r.linked_return_date||''))
+        : '';
+      return {
+        date:r.attendance_date,matricule:r.matricule,
+        nomPrenom:r.nom_prenom||r.nom_prenom_snapshot||'',
+        fonction:r.fonction||'',aeroport:r.p_aeroport||r.aeroport||'',
+        service:r.p_service||r.service||'',division:r.service||'',
+        statut:r.status,dateHeure:r.last_modified||'',
+        session:r.username||'',utilisateur:r.username||'',
+        roleCreateur:r.creator_role||'ENTRY',statutManager:r.manager_status||'',
+        dateRetour:linkedReturnDate,manager:r.manager_name||'',
+        absenceType:r.absence_type||'',
+        typeValidated:!!r.absence_type_validated_at,
+        typeValidatedAt:r.absence_type_validated_at||'',
+        typeValidatedBy:r.manager_name||'',
+        absenceStartDate:r.status==='ABS'?r.attendance_date:'',
+        absenceEndDate:linkedReturnDate?shiftIsoDate(linkedReturnDate,-1):'',
+        returnDate:linkedReturnDate,
+        returnValidated:validatedReturn,
+        returnValidatedAt:validatedReturn?r.return_validated_at:'',
+        returnValidatedBy:validatedReturn?(r.return_validation_session||''):'',
+        directReturn:explicitManagerReturn,
+        modifiable:r.attendance_date===todayAlgiers()&&
+          (auth.role==='ADMIN'||(r.creator_role===auth.role&&norm(r.username)===norm(auth.name)))
+      };
+    });
+
+  // Build exactly one PRESENT/OK row per employee and effective return date
+  // for ALL absence types after Manager validation (not only direct returns).
+  // The original ADM ABS row remains in history on its original absence date.
+  const returnSources=new Map();
+  for(const r of sourceRows){
+    const isValidatedReturn =
+      !!r.return_validated_at &&
+      r.manager_status==='PRESENT_ON_SITE' &&
+      !!r.return_date;
+    if(!isValidatedReturn) continue;
+
+    const returnDate=normalizeDate(r.return_date);
+    if(!returnDate) continue;
+    if(date && returnDate!==date) continue;
+    if(!date && filters.dateFrom && returnDate<normalizeDate(filters.dateFrom)) continue;
+    if(!date && filters.dateTo && returnDate>normalizeDate(filters.dateTo)) continue;
+    if(auth.role==='MANAGER' && !sameService(r.p_service||r.service,auth.service)) continue;
+
+    const key=`${normalizeMatriculeD1(r.matricule)}|${returnDate}`;
+    const previous=returnSources.get(key);
+    // Prefer the earliest originating absence so its full original dates survive.
+    if(!previous || r.attendance_date<previous.attendance_date) returnSources.set(key,r);
+  }
+
+  for(const [key,r] of returnSources){
+    const returnDate=normalizeDate(r.return_date);
+    const mat=normalizeMatriculeD1(r.matricule);
+    const isDirectReturn=r.absence_type==='Retour sans passer par la réception';
+    const sameDay=normalizeDate(r.attendance_date)===returnDate;
+    const meta={
+      statut:'OK',
+      statutOrigine:'Absent',
+      roleCreateur:'MANAGER',
+      absenceType:r.absence_type||'',
+      typeValidated:!!r.absence_type_validated_at,
+      typeValidatedAt:r.absence_type_validated_at||'',
+      typeValidatedBy:r.manager_name||'',
+      absenceStartDate:sameDay?'':r.attendance_date,
+      absenceEndDate:sameDay?'':shiftIsoDate(returnDate,-1),
+      dateDebutAbsence:sameDay?'':r.attendance_date,
+      dateFinAbsence:sameDay?'':shiftIsoDate(returnDate,-1),
+      dateRetourTravail:returnDate,
+      dateRetour:returnDate,
+      returnDate,
+      returnValidated:true,
+      returnValidatedAt:r.return_validated_at,
+      returnValidatedBy:r.return_validation_session||'',
+      directReturn:isDirectReturn,
+      statutManager:'PRESENT_ON_SITE',
+      modifiable:false
+    };
+    const existing=shaped.find(x=>
+      normalizeDate(x.date)===returnDate &&
+      normalizeMatriculeD1(x.matricule)===mat
+    );
+    if(existing) Object.assign(existing,meta);
+    else shaped.push({
+      date:returnDate,
+      matricule:r.matricule,
+      nomPrenom:r.nom_prenom||r.nom_prenom_snapshot||'',
+      fonction:r.fonction||'',
+      aeroport:r.p_aeroport||r.aeroport||'',
+      service:r.p_service||r.service||'',
+      division:r.service||'',
+      dateHeure:r.manager_processed_at||'',
+      session:r.manager_name||'',
+      utilisateur:r.manager_name||'',
+      ...meta
+    });
+  }
+
+  // Final safeguard: one effective return row per employee/date for every
+  // validated return type, while keeping the original ABS history row intact.
+  const result=[], indexByKey=new Map();
+  const validatedReturnKeys=new Set(returnSources.keys());
+  for(const row of shaped){
+    const key=`${normalizeMatriculeD1(row.matricule)}|${normalizeDate(row.date)}`;
+    const belongsToValidatedReturn=validatedReturnKeys.has(key);
+    if(!row.returnValidated && !belongsToValidatedReturn){result.push(row);continue;}
+    if(!indexByKey.has(key)){
+      indexByKey.set(key,result.length);
+      result.push(row);
+    }else{
+      const existing=result[indexByKey.get(key)];
+      // Keep one row only for this employee on the effective return date.
+      if(row.returnValidated===true) Object.assign(existing,row);
+    }
+  }
+  return result;
+}
+async function dashboard(env,date,auth) {
+  const target=normalizeDate(date||todayAlgiers());
+  let sql='SELECT a.* FROM attendance a LEFT JOIN personnel p ON p.matricule=a.matricule'; const binds=[];
+  if(auth.role==='MANAGER'){sql+=" WHERE LOWER(TRIM(COALESCE(p.service,a.service,'')))=LOWER(TRIM(?)) AND a.attendance_date=?";binds.push(auth.service,target);}
+  else {sql+=' WHERE a.attendance_date=?';binds.push(target);}
+  const rows=await env.DB.prepare(sql).bind(...binds).all();
+  const stats={total:0,ok:0,abs:0,imp:0,managerConfirmed:0,managerPresent:0};
+  for(const r of rows.results||[]){let s=r.status; if(s==='IMP'&&r.creator_role==='ENTRY'){
+    const approved=await env.DB.prepare(`SELECT 1 AS ok FROM attendance x WHERE x.matricule=? AND x.status='ABS' AND x.creator_role='ADM' AND x.attendance_date<? AND x.return_validated_at IS NOT NULL ORDER BY x.attendance_date DESC LIMIT 1`).bind(r.matricule,target).first();
+    if(!approved)s='ABS';
+  }
+  stats.total++;if(s==='OK')stats.ok++;else if(s==='ABS')stats.abs++;else if(s==='IMP')stats.imp++;
+  if(r.manager_status==='ABSENCE_CONFIRMED')stats.managerConfirmed++;if(r.manager_status==='PRESENT_ON_SITE')stats.managerPresent++;
+  }
+  if(!['ADMIN','ADM'].includes(auth.role)){stats.managerConfirmed=0;stats.managerPresent=0;}
+  return {date:target,stats};
+}
+async function reportData(env,filters,auth) {
+  const rows=await attendanceHistory(env,{dateFrom:filters.dateFrom,dateTo:filters.dateTo,service:filters.service,aeroport:filters.aeroport,statut:filters.statut},auth);
+  return rows.reverse().map(r=>({...r,statutOrigine:r.statut==='OK'?'Présent':r.statut==='ABS'?'Absent':''}));
+}
+async function adminListSessions(env) {
+  const r=await env.DB.prepare('SELECT session_name,role,service,status,password_hash,can_write,created_at FROM app_users ORDER BY session_name').all();
+  return (r.results||[]).map(x=>({name:x.session_name,role:x.role,service:x.service||'',status:x.status,passwordSet:!!x.password_hash,createdAt:x.created_at||'',canWrite:!!x.can_write}));
+}
+async function adminCreateSession(env,p,auth) {
+  const name=String(p.sessionName||'').trim(),role=String(p.role||'ENTRY').toUpperCase();
+  if(!name||name.length>80||norm(name)==='admin')fail('Nom de session invalide (1 à 80 caractères). ADMIN est réservé.');
+  if(!['ENTRY','ADM'].includes(role))fail('Rôle invalide.');
+  try{await env.DB.prepare('INSERT INTO app_users(session_name,role,status,can_write,created_by,created_at,updated_at) VALUES(?,?,\'PENDING_PASSWORD_RESET\',?,?,?,?)').bind(name,role,p.canWrite===false?0:1,auth.name,new Date().toISOString(),new Date().toISOString()).run();}
+  catch(e){fail('Cette session existe déjà.');}
+  const created=await env.DB.prepare('SELECT id FROM app_users WHERE session_name=? COLLATE NOCASE').bind(name).first();
+  const activationCode=await issuePasswordResetCode(env,created.id);
+  await logAudit(env,auth,'session.created','app_user',name,{role});
+  return {message:'Session créée. Transmettez le code temporaire au titulaire pour définir son mot de passe.',activationCode,expiresInHours:24};
+}
+async function adminSetSessionStatus(env,p,auth) {
+  const name=String(p.sessionName||'').trim();if(!name||norm(name)==='admin')fail('Le compte ADMIN ne peut pas être désactivé.');
+  const status=p.active===true?'ACTIVE':'INACTIVE';const r=await env.DB.prepare('UPDATE app_users SET status=?,updated_at=? WHERE session_name=? COLLATE NOCASE').bind(status,new Date().toISOString(),name).run();
+  if(!r.meta.changes)fail('Session introuvable.');
+  if(status==='INACTIVE')await env.DB.prepare('UPDATE sessions SET revoked_at=? WHERE user_id=(SELECT id FROM app_users WHERE session_name=? COLLATE NOCASE) AND revoked_at IS NULL').bind(new Date().toISOString(),name).run();
+  await logAudit(env,auth,'session.status.changed','app_user',name,{status});
+  return {message:status==='ACTIVE'?'Session activée.':'Session désactivée. Les accès sont immédiatement bloqués.'};
+}
+async function adminSetSessionWrite(env,p,auth) {
+  const name=String(p.sessionName||'').trim();if(!name||norm(name)==='admin')fail('Nom de session invalide.');
+  const r=await env.DB.prepare('UPDATE app_users SET can_write=?,updated_at=? WHERE session_name=? COLLATE NOCASE').bind(p.canWrite===true?1:0,new Date().toISOString(),name).run();
+  if(!r.meta.changes)fail('Session introuvable.');
+  await logAudit(env,auth,'session.write_permission.changed','app_user',name,{canWrite:p.canWrite===true});
+  return {message:p.canWrite===true?'Saisie activée pour cette session.':'Session passée en lecture seule.'};
+}
+async function adminDeleteSession(env,p,auth) {
+  const name=String(p.sessionName||'').trim();if(!name||norm(name)==='admin')fail('Le compte ADMIN ne peut pas être supprimé.');
+  const r=await env.DB.prepare('DELETE FROM app_users WHERE session_name=? COLLATE NOCASE').bind(name).run();
+  if(!r.meta.changes)fail('Session introuvable.');
+  await logAudit(env,auth,'session.deleted','app_user',name,{});
+  return {message:'Session supprimée.'};
+}
+async function adminResetSessionPassword(env,p,auth) {
+  const name=String(p.sessionName||'').trim();
+  if(!name||norm(name)==='admin')fail('Nom de session invalide.');
+  const user=await env.DB.prepare("SELECT id,session_name,role,status FROM app_users WHERE session_name=? COLLATE NOCASE").bind(name).first();
+  if(!user)fail('Session introuvable.',404);
+  if(!['ADM','ENTRY'].includes(String(user.role).toUpperCase())) fail('ADMIN peut réinitialiser uniquement les sessions ADM et Saisie initiale.',403);
+  const now=new Date().toISOString();
+  await env.DB.prepare("UPDATE app_users SET password_salt=NULL,password_hash=NULL,status='PENDING_PASSWORD_RESET',updated_at=? WHERE id=?").bind(now,user.id).run();
+  await env.DB.prepare('UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL').bind(now,user.id).run();
+  const activationCode=await issuePasswordResetCode(env,user.id);
+  await logAudit(env,auth,'session.password.reset','app_user',user.session_name,{role:user.role});
+  return {message:'Mot de passe réinitialisé. Transmettez le code temporaire au titulaire.',activationCode,expiresInHours:24};
+}
